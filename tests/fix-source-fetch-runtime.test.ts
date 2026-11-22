@@ -1,5 +1,5 @@
 import {afterAll,beforeAll,beforeEach,describe,expect,test} from 'vitest';
-import {Miniflare,Response as EdgeResponse} from 'miniflare';
+import {Miniflare, convertV4MiniflareOptions,Response as EdgeResponse} from 'miniflare';
 import {build} from 'esbuild';
 import {resolve} from 'node:path';
 
@@ -17,7 +17,7 @@ beforeAll(async()=>{
         } catch(error) {return new Response(error.message,{status:502});}
       }};`,
   }});
-  runtime=new Miniflare({modules:true,script:bundle.outputFiles[0]!.text,compatibilityDate:'2026-06-20',
+  runtime=new Miniflare(convertV4MiniflareOptions({modules:true,script:bundle.outputFiles[0]!.text,compatibilityDate:'2026-06-20',
     outboundService:request=>{
       const url=new URL(request.url);requests.push(request.url);
       if(url.hostname!=='generator.ryuu.lol')return new EdgeResponse('Redirect must not be followed',{status:500});
@@ -25,7 +25,7 @@ beforeAll(async()=>{
       return status===200?new EdgeResponse('archive',{status:200}):
         new EdgeResponse('redirect',{status,headers:{Location:'https://other.test/file.zip'}});
     },
-  });
+  }));
 });
 beforeEach(()=>{requests=[];});
 afterAll(async()=>{await runtime?.dispose();});

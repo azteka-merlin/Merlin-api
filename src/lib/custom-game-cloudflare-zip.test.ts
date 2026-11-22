@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { build } from "esbuild";
-import { Miniflare } from "miniflare";
+import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { hashCloudflareZipEntry, planCloudflareZip } from "./custom-game-cloudflare-zip";
 import { DEFLATE64_BASE64, DEFLATE64_BYTES } from "./test-support/deflate64-fixture";
 
@@ -209,6 +209,32 @@ describe("Cloudflare ZIP planning and streaming", () => {
     expect(plan.files.at(-1)?.path).toBe("game/data/277421.bin");
   }, 120_000);
 
+  it("plans the reported package scale inside a Worker runtime", async () => {
+    const bundled = await build({ bundle: true, write: false, format: "esm", platform: "browser", external: ["node:zlib"],
+      plugins: [{ name: "worker-wasm-module", setup(builder) {
+        builder.onResolve({ filter: /zlib-streams\.wasm$/ }, () => ({ path: "./deflate64.wasm", external: true }));
+      } }], stdin: { resolveDir: fileURLToPath(new URL("../../", import.meta.url).href),
+      contents: `import { planCloudflareZip } from "./src/lib/custom-game-cloudflare-zip.ts";
+      export default { async fetch(request, env) {
+        if (request.method === "PUT") { await env.BUCKET.put("zip", await request.arrayBuffer()); return new Response("ok"); }
+        const object = await env.BUCKET.head("zip");
+        const plan = await planCloudflareZip(env.BUCKET, "zip", object.etag, object.size);
+        return Response.json({ count: plan.files.length, bytes: plan.totalSizeBytes });
+      } };`, loader: "ts" } });
+    const runtime = new Miniflare(convertV4MiniflareOptions({ modules: [
+      { type: "ESModule", path: "worker.mjs", contents: bundled.outputFiles[0]!.text },
+      { type: "CompiledWasm", path: "deflate64.wasm", contents: readFileSync(createRequire(import.meta.url).resolve("zlib-streams/zlib-streams.wasm")) }],
+      compatibilityDate: "2026-06-20", compatibilityFlags: ["nodejs_compat"], r2Buckets: ["BUCKET"], cpuTimeLimit: 30_000 }));
+    try {
+      const fixture = zip(Array.from({ length: 277_422 }, (_, index) => ({ name: `game/data/${index}.bin`, data: "x" })), true);
+      const uploaded = await runtime.dispatchFetch("https://worker/", { method: "PUT", body: fixture.bytes });
+      expect(uploaded.status).toBe(200);
+      const response = await runtime.dispatchFetch("https://worker/");
+      expect(response.status, await response.clone().text()).toBe(200);
+      expect(await response.json()).toEqual({ count: 277_422, bytes: 277_422 });
+    } finally { await runtime.dispose(); }
+  }, 180_000);
+
   it("rejects overlapping local records and central directory truncation", async () => {
     const fixture = zip([{ name: "a.exe", data: "x" }, { name: "b.exe", data: "x" }]);
     fixture.bytes.writeUInt32LE(0, fixture.locations[1]!.central + 42);
@@ -274,11 +300,11 @@ describe("Cloudflare ZIP in workerd", () => {
           const files = []; for(const entry of plan.files) files.push(await hashCloudflareZipEntry(env.BUCKET, 'zip', object.etag, object.size, entry));
           return Response.json({files, totalSizeBytes: plan.totalSizeBytes});
         } catch(error) { return new Response(error.stack, {status: 500}); } } };`, loader: "ts" } });
-    const runtime = new Miniflare({ modules: [
+    const runtime = new Miniflare(convertV4MiniflareOptions({ modules: [
       { type: "ESModule", path: "worker.mjs", contents: bundled.outputFiles[0]!.text },
       { type: "CompiledWasm", path: "deflate64.wasm", contents: readFileSync(createRequire(import.meta.url).resolve("zlib-streams/zlib-streams.wasm")) },
     ],
-      compatibilityDate: "2026-06-20", compatibilityFlags: ["nodejs_compat"], r2Buckets: ["BUCKET"] });
+      compatibilityDate: "2026-06-20", compatibilityFlags: ["nodejs_compat"], r2Buckets: ["BUCKET"] }));
     try {
       const data = Buffer.alloc(2 * 1024 ** 2); for (let index = 0; index < data.length; index++) data[index] = index * 31 % 251;
       for (const diskCount of [undefined, 0, 1]) {

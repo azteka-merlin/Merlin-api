@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { build } from 'esbuild';
-import { Miniflare } from 'miniflare';
+import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -36,9 +36,9 @@ test('Durable Object provides a snapshot and does not infer an incident without 
     modules: true, script: bundled.outputFiles[0].text, compatibilityDate: '2026-06-20',
     durableObjects: { STATUS: { className: 'MerlinStatus', useSQLite: true } },
     bindings: { STATUS_V1: '1', STATUS_PROBES_ENABLED: '1' },
-    durableObjectsPersist: mkdtempSync(join(tmpdir(), 'merlin-status-test-')),
+    resourcePersistencePath: mkdtempSync(join(tmpdir(), 'merlin-status-test-')),
   };
-  let mf = new Miniflare(options);
+  let mf = new Miniflare(convertV4MiniflareOptions(options));
   try {
     const snapshot = await (await mf.dispatchFetch('http://localhost/snapshot')).json();
     assert.deepEqual(snapshot, { schemaVersion: 1, revision: 0, incidents: [], correctionsSource: { ryuuEnabled: true } });
@@ -123,13 +123,13 @@ test('Durable Object provides a snapshot and does not infer an incident without 
     assert.equal(unknown.history.at(-1).action, 'expired_unknown');
     socket.close(1000, 'done');
     await mf.dispose();
-    mf = new Miniflare(options);
+    mf = new Miniflare(convertV4MiniflareOptions(options));
     const restored = await (await mf.dispatchFetch('http://localhost/admin')).json();
     assert.equal(restored.revision, unknown.revision);
     assert.deepEqual(restored.incidents, unknown.incidents);
     assert.equal(restored.history.at(-1).action, 'expired_unknown');
     await mf.dispose();
-    mf = new Miniflare({ ...options, durableObjectsPersist: mkdtempSync(join(tmpdir(), 'merlin-status-no-probes-')), bindings: { STATUS_V1: '1', STATUS_PROBES_ENABLED: '0' } });
+    mf = new Miniflare(convertV4MiniflareOptions({ ...options, resourcePersistencePath: mkdtempSync(join(tmpdir(), 'merlin-status-no-probes-')), bindings: { STATUS_V1: '1', STATUS_PROBES_ENABLED: '0' } }));
     for (const [result, subject, operation] of [['failure','a','1'], ['failure','b','2'], ['failure','c','3'], ['success','d','4']]) {
       await mf.dispatchFetch('http://localhost/evidence', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ feature: 'add_games', source: 'other', result, subject, operation }) });
     }

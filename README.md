@@ -41,6 +41,21 @@ Do not document credentials, tokens, personal paths, private emails, infrastruct
 - `migrations/`: D1 schema migrations.
 - `scripts/bootstrap-admin.mjs`: generates the SQL needed to create the first admin user.
 
+## Node.js toolchain
+
+Use Node.js 24.22.3 LTS or a newer patched 24.x release. The minimum is enforced
+by `engines` and `.npmrc`; `.node-version` selects the validated baseline.
+Use `npm ci` to install the committed lockfile. Configure external build
+environments to use the same Node version before running their next build.
+
+Wrangler is pinned together with its Miniflare/workerd versions. The explicit
+Miniflare beta matches the dependency shipped by stable Wrangler 4.166.0.
+After changing this toolchain, run `npm test`, `npm run validate:premium`,
+and `npm run test:premium:proof`. These use local test fixtures, not production.
+
+Production runs on Cloudflare's managed runtime. Updating local Node does not
+change Worker compatibility dates, bindings, migrations, or deployed versions.
+
 ## Local Development
 
 ```powershell

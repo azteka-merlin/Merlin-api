@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSync, readdirSync } from 'node:fs';
 import { URL as NodeURL } from 'node:url';
-import { Miniflare } from 'miniflare';
+import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import worker from '../index';
 import type { AppBindings, AppContext } from '../types';
 import { signAccessToken } from './auth';
@@ -29,10 +29,10 @@ async function fixture() {
       .all().map(row => String(row.sql));
   } finally { schema.close(); }
 
-  const runtime = new Miniflare({
+  const runtime = new Miniflare(convertV4MiniflareOptions({
     modules: true, script: 'export default { fetch() { return new Response("local test only"); } };',
     compatibilityDate: '2026-06-20', d1Databases: ['DB'],
-  });
+  }));
   runtimes.push(runtime);
   const database = await runtime.getD1Database('DB');
   await database.batch(definitions.map(sql => database.prepare(sql)));

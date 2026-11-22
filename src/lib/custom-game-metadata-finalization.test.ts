@@ -240,7 +240,7 @@ describe("bounded folder metadata finalization", () => {
         finalizationRequests, metadataBytes: totalBytes,
         elapsedMs: Math.round(performance.now() - startedAt), heapStartBytes: startMemory.heapUsed,
         heapEndBytes: endMemory.heapUsed, sampledPeakHeapBytes: peakHeapBytes, rssEndBytes: endMemory.rss,
-        sampledPeakRssBytes: peakRssBytes, runtime: "node-22 + SQLite/D1-compatible harness" })}\n`);
+        sampledPeakRssBytes: peakRssBytes, runtime: `node-${process.versions.node} + SQLite/D1-compatible harness` })}\n`);
     }, 180_000);
   }
 

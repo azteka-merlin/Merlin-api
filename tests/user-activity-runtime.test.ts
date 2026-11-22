@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "vitest";
-import { Miniflare } from "miniflare";
+import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { readFileSync } from "node:fs";
 import { listUserActivityLogs, writeUserActivityLog } from "../src/lib/user-activity-service";
 import type { AppContext } from "../src/types";
@@ -8,10 +8,10 @@ let runtime: Miniflare;
 let context: AppContext;
 
 beforeAll(async () => {
-  runtime = new Miniflare({
+  runtime = new Miniflare(convertV4MiniflareOptions({
     modules: true, script: "export default { fetch() { return new Response('ok'); } }",
     compatibilityDate: "2026-06-20", d1Databases: ["DB"],
-  });
+  }));
   const db = await runtime.getD1Database("DB");
   const schema = readFileSync(new URL("../migrations/0003_user_activity_logs.sql", import.meta.url), "utf8");
   await db.prepare("CREATE TABLE licenses (id INTEGER PRIMARY KEY)").run();

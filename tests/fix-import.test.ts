@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { Miniflare } from 'miniflare';
+import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { readFileSync } from 'node:fs';
 import { Hono } from 'hono';
 import { HTTPException } from 'hono/http-exception';
@@ -23,8 +23,8 @@ async function enqueue(ids:string[]){return app.request('/panel-api/fix-import/e
 
 beforeEach(async()=>{
   vi.clearAllMocks();
-  runtime=new Miniflare({modules:true,script:'export default {fetch(){return new Response("local");}}',
-    compatibilityDate:'2026-06-20',d1Databases:['DB'],r2Buckets:['FILES']});
+  runtime=new Miniflare(convertV4MiniflareOptions({modules:true,script:'export default {fetch(){return new Response("local");}}',
+    compatibilityDate:'2026-06-20',d1Databases:['DB'],r2Buckets:['FILES']}));
   const db=await runtime.getD1Database('DB');
   for(const migration of ['0096_fix_import_queue.sql','0097_fix_import_local_upload.sql','0098_fix_import_resume.sql','0099_fix_import_source_tags.sql']) {
     const sql=readFileSync(new URL(`../migrations/${migration}`,import.meta.url),'utf8');

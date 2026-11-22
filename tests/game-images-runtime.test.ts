@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "vitest";
-import { Miniflare, Response as EdgeResponse } from "miniflare";
+import { Miniflare, convertV4MiniflareOptions, Response as EdgeResponse } from "miniflare";
 import { build } from "esbuild";
 import { resolve } from "node:path";
 import { gameImageSource } from "../src/lib/game-images";
@@ -86,7 +86,7 @@ beforeAll(async () => {
       };
     ` },
   });
-  runtime = new Miniflare({
+  runtime = new Miniflare(convertV4MiniflareOptions({
     modules: true, script: bundle.outputFiles[0]!.text, compatibilityDate: "2026-06-20",
     bindings: { ENVIRONMENT: "staging" }, r2Buckets: ["MERLIN_FILES"], d1Databases: ["merlin_db"],
     queueProducers: { GAME_IMAGE_QUEUE: "merlin-game-images-staging" },
@@ -103,7 +103,7 @@ beforeAll(async () => {
       if (url.hostname === "store.steampowered.com") return new EdgeResponse("{}", { headers: { "Content-Type": "application/json" } });
       return new EdgeResponse(null, { status: 404 });
     },
-  });
+  }));
   const db = await runtime.getD1Database("merlin_db");
   await db.prepare("CREATE TABLE games_catalog (app_id TEXT PRIMARY KEY, name TEXT)").run();
   await db.prepare("CREATE TABLE catalog_games (app_id TEXT PRIMARY KEY, name TEXT)").run();
