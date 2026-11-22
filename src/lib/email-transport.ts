@@ -11,6 +11,8 @@ type DeliveryOptions = {
   beforeSend?: () => Promise<void>;
   /** Frozen messages created by the old Resend-only dispatcher stay on Resend. */
   legacyResend?: boolean;
+  /** Recovery may refresh content only before any provider send has started. */
+  allowUnstartedPayloadRefresh?: boolean;
 };
 const BREVO_BUDGET_MS = 3_000;
 const RESEND_BUDGET_MS = 5_000;
@@ -104,6 +106,13 @@ export async function sendTransactionalEmail(env: AppBindings, message: EmailMes
     await db.prepare(`UPDATE email_delivery_routes SET payload_hash=?,provider='pending',provider_started_at=NULL,
       message_id=NULL,created_at=?,updated_at=? WHERE delivery_key=? AND message_id IS NOT NULL AND updated_at=?`)
       .bind(payloadHash,at,at,key,route.updated_at).run();
+    route = (await read())!;
+  }
+  if (options.allowUnstartedPayloadRefresh && route.payload_hash !== payloadHash &&
+      route.provider === 'pending' && !route.provider_started_at && !route.message_id) {
+    await db.prepare(`UPDATE email_delivery_routes SET payload_hash=?,updated_at=? WHERE delivery_key=?
+      AND provider='pending' AND provider_started_at IS NULL AND message_id IS NULL AND payload_hash=?`)
+      .bind(payloadHash,at,key,route.payload_hash).run();
     route = (await read())!;
   }
   if (route.payload_hash !== payloadHash) throw new Error('Email idempotency key was reused with different content');

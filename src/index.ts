@@ -1,3 +1,6 @@
+import {runCustomGameMaintenance,CUSTOM_GAME_CLEANUP_CRON,BILLING_EMAIL_CRON} from './lib/custom-game-maintenance';
+import {runBillingRecoveryJob} from './lib/billing-recovery-job';
+import {checkBillingNotificationAlerts} from './lib/billing-delivery-alerts';
 import { getHubcapCircuitStatus } from "./lib/hubcap-quota";
 export { MerlinStatus } from "./lib/service-status";
 import { fromHono } from "chanfana";
@@ -3049,6 +3052,15 @@ app.post("/panel-api/payments/checkouts/:sessionId/sync-stripe", async (c) => {
   return c.json({ success: true, result }, 200);
 });
 
+app.post("/panel-api/custom-games/cleanup", async c => {
+  const session = await requireAdminSession(c, {mutate:true});
+  const result = await runCustomGameMaintenance(c.env, 'admin');
+  if (result.status === 'disabled') return c.json({success:false,error:'A limpeza de dados reais está desativada em staging.'},403);
+  if (result.status === 'busy') return c.json({success:false,error:'Já existe uma limpeza em andamento.'},409);
+  await writeAdminAuditLog(c,{adminUserId:session.session.admin_user_id,action:'custom_games_cleanup',metadata:result});
+  return c.json({success:true,...result});
+});
+
 app.get("/panel-api/updates", async (c) => {
   await requireAdminSession(c);
   const latest = await readMerlinUpdateMetadata(c.env);
@@ -4718,22 +4730,33 @@ export default {
     await consumeCustomGameIndexQueue(batch as MessageBatch<IntegrityQueueMessage>, env);
   },
   async scheduled(controller: ScheduledController, env: AppBindings, _ctx: ExecutionContext) {
-    _ctx.waitUntil(processFixImportQueue(env).catch(() => console.error('[FixImport] processing-failed')));
-    // Staging runs only explicitly selected test imports. Keep billing,
-    // notifications and all the previously disabled scheduled jobs off here.
-    if (env.ENVIRONMENT === 'staging') return;
+    if (env.ENVIRONMENT === 'staging') {
+      _ctx.waitUntil(processFixImportQueue(env).catch(() => console.error('[FixImport] processing-failed')));
+      return;
+    }
     const scheduledAt = new Date(controller.scheduledTime);
+    // Each schedule has its own invocation. Never launch game maintenance in an email invocation.
+    if (controller.cron === CUSTOM_GAME_CLEANUP_CRON) {
+      await runCustomGameMaintenance(env,'cron');
+      return;
+    }
+    if (controller.cron === BILLING_EMAIL_CRON) {
+      try { await runBillingNotificationCron(env,scheduledAt); }
+      finally { await checkBillingNotificationAlerts(env,new Date(),_ctx); }
+      return;
+    }
+    await runBillingRecoveryJob(env).catch(()=>console.error('[billing-notifications] recovery-failed'));
+    if (scheduledAt.getUTCMinutes()%5===0) await checkBillingNotificationAlerts(env,new Date(),_ctx)
+      .catch(()=>console.error('[billing-notifications] monitor-failed'));
+    await runPremiumNotificationCron(env,scheduledAt).catch(()=>console.error('[PremiumNotifications] dispatch-failed'));
+    _ctx.waitUntil(processFixImportQueue(env).catch(() => console.error('[FixImport] processing-failed')));
     _ctx.waitUntil(dispatchGameImageImport(env)
       .catch(() => console.error("[game-images] bulk-import-dispatch-failed"))
       .then(() => syncLegacyWaitingIndex(env))
       .catch(error => console.warn("[game-images] waiting-index-sync-failed", error)));
     _ctx.waitUntil(refreshGameImageDashboardHistory(env));
-    _ctx.waitUntil(runPremiumNotificationCron(env,scheduledAt).catch(()=>console.error('[PremiumNotifications] dispatch-failed')));
     _ctx.waitUntil(dispatchPendingIntegrityQueue(env).catch(() => {
       console.error("[CustomGamesIntegrity] queue-dispatch-failed");
-    }));
-    if (scheduledAt.getUTCMinutes() === 0) _ctx.waitUntil(cleanupCustomGamePackages(env).catch(() => {
-      console.error("[CustomGamesVersions] cleanup-failed");
     }));
     if (scheduledAt.getUTCMinutes() === 0) _ctx.waitUntil(capturePaidSubscriberSnapshot(env, scheduledAt).catch(() => {
       console.error("[Finance] subscriber-snapshot-failed");
@@ -4742,13 +4765,6 @@ export default {
       await Promise.all([runCatalogEnrichment(env), runCatalogAvailabilitySync(env)]);
       return;
     }
-    const billingHour = new Intl.DateTimeFormat("en-US", {
-      timeZone: "America/Sao_Paulo", hour: "2-digit", hourCycle: "h23",
-    }).format(scheduledAt);
-    _ctx.waitUntil(cleanupExpiredGameUploads(env.CUSTOM_GAMES, Date.now(), 10, env.merlin_db).catch(error => {
-      console.error("[CustomGamesUpload] cleanup-failed", { message: error instanceof Error ? error.message : "Unknown error" });
-    }));
-    if (billingHour === "09" || billingHour === "19") await runBillingNotificationCron(env, scheduledAt);
     {
       const cronContext = { env, executionCtx: _ctx } as AppContext;
       await Promise.all([runCatalogAvailabilitySync(env), refreshConfirmedDenuvo(env), applyDuePixScheduledRenewals(cronContext)]);

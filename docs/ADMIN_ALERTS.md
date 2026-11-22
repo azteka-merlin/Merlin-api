@@ -15,3 +15,17 @@ The Admin UI uses authenticated `/panel-api/alerts/*` routes. Push opt-in is a d
 5. In an authenticated Admin session, open `/alerts` on each desired device and click "Ativar avisos". Test delivery with a controlled worker failure in staging before enabling production.
 
 The admin push device endpoint is validated against supported browser push services and capped at ten devices per administrator. Expired subscriptions are removed after push services return 404 or 410. Push is best-effort; the D1 incident history remains the source of truth if the device is offline or suppresses notifications.
+
+## Avisos de vencimento
+
+O tipo `billing_email_delivery` aparece como **Envio de e-mails** no Admin.
+O cron por minuto executa, a cada cinco minutos, uma checagem que confere
+os horários de 09h e 19h de Brasília do dia e do dia anterior. Falhas explícitas,
+ausência de registro após dez minutos e processamento abandonado geram incidentes
+críticos. Estados idênticos não repetem ocorrências nem push. Horários futuros,
+envios aceitos e avisos cobertos não disparam alerta. Um horário recuperado
+resolve automaticamente o incidente correspondente; a revisão manual continua disponível.
+
+O payload traz apenas IDs técnicos, horário e contagens. Os destinatários e
+chaves não são copiados para os alertas. A investigação detalhada continua em
+**Avisos por e-mail > Vencimentos**.

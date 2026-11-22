@@ -172,3 +172,22 @@ describe('existing Merlin email flows',()=>{
     expect(bodies[2].htmlContent).toContain('https://api-merlin.com/meu-acesso');
   });
 });
+
+describe('explicit recovery of unstarted deliveries',()=>{
+  it('refreshes stale content only when no provider send ever started',async()=>{
+    const h=harness();
+    const key=[...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode('production:test-message')))].map(b=>b.toString(16).padStart(2,'0')).join('');
+    h.db.prepare("INSERT INTO email_delivery_routes(delivery_key,payload_hash,provider,created_at,updated_at) VALUES(?,'old-payload','pending',?,?)")
+      .run(key,new Date().toISOString(),new Date().toISOString());
+    await expect(sendTransactionalEmail(h.env,message,'test-message',{request:h.request,allowUnstartedPayloadRefresh:true})).resolves.toEqual({id:'brevo-id',provider:'brevo'});
+    expect(h.db.prepare('SELECT provider,message_id FROM email_delivery_routes').get()).toEqual({provider:'brevo',message_id:'brevo-id'});
+  });
+  it('cannot refresh content after a provider attempt has started',async()=>{
+    const h=harness();
+    const key=[...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode('production:test-message')))].map(b=>b.toString(16).padStart(2,'0')).join('');
+    h.db.prepare("INSERT INTO email_delivery_routes(delivery_key,payload_hash,provider,provider_started_at,created_at,updated_at) VALUES(?,'old-payload','resend',?,?,?)")
+      .run(key,new Date().toISOString(),new Date().toISOString(),new Date().toISOString());
+    await expect(sendTransactionalEmail(h.env,message,'test-message',{request:h.request,allowUnstartedPayloadRefresh:true})).rejects.toThrow('different content');
+    expect(h.request).not.toHaveBeenCalled();
+  });
+});

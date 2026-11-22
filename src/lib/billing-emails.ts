@@ -16,6 +16,7 @@ export type BillingEmailInput = {
   name: string | null;
   ctaUrl: string;
   idempotencyKey: string;
+  allowUnstartedPayloadRefresh?: boolean;
   expiresAt?: string | null;
   daysUntilExpiry?: number | null;
   daysSinceExpiry?: number | null;
@@ -298,5 +299,5 @@ export function renderBillingEmail(input: BillingEmailInput) {
 
 export async function sendBillingEmail(c: BillingEmailContext, input: BillingEmailInput) {
   const message = renderBillingEmail(input);
-  return sendTransactionalEmail(c.env, {from:getEmailFrom(c),to:[input.email],...message},input.idempotencyKey);
+  return sendTransactionalEmail(c.env, {from:getEmailFrom(c),to:[input.email],...message},input.idempotencyKey,{allowUnstartedPayloadRefresh:input.allowUnstartedPayloadRefresh});
 }

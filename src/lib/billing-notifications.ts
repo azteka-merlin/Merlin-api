@@ -264,7 +264,8 @@ async function sendOnce(
     daysSinceExpiry?: number | null;
     invoiceAmount?: string | null;
     licenseKey?: string | null;
-    source?: "cron" | "admin" | "system";
+    source?: "cron" | "admin" | "system" | "recovery";
+    allowUnstartedPayloadRefresh?: boolean;
   },
 ) {
   const notificationId = await reserveBillingNotification(c, input);
@@ -279,6 +280,7 @@ async function sendOnce(
       name: input.name,
       ctaUrl: input.ctaUrl,
       idempotencyKey: input.dedupeKey,
+      allowUnstartedPayloadRefresh: input.allowUnstartedPayloadRefresh,
       expiresAt: input.expiresAt ? displayExpiryDate(input.expiresAt) : null,
       daysUntilExpiry: input.daysUntilExpiry,
       daysSinceExpiry: input.daysSinceExpiry,
@@ -719,13 +721,22 @@ export async function getBillingNotificationsDashboard(env: AppBindings, date: s
   for (const { row, slot, scheduledAt } of entries) {
     const dedupeKey = `${slot.kind === "reminder" ? "expiration_reminder" : "access_expired"}:license:${row.id}:expires:${dateOnly(row.expires_at)}:${slot.code}`;
     const notification = byKey.get(dedupeKey);
-    const previousSentAt = notification ? null : await replacedByLegacyEmail(c, row, slot);
+    // A later accepted reminder or expired-access notice covers a missed older
+    // slot for this exact expiry. Preserve the original attempt in the history.
+    const laterAccepted = notification?.status !== "sent" && scheduledAt <= now.toISOString()
+      ? await env.merlin_db.prepare(
+        "SELECT sent_at FROM billing_notifications WHERE license_id=? AND status='sent' AND sent_at>=? AND (instr(dedupe_key,?)=1 OR instr(dedupe_key,?)=1) ORDER BY sent_at DESC LIMIT 1")
+        .bind(row.id,scheduledAt,
+          'expiration_reminder:license:'+row.id+':expires:'+dateOnly(row.expires_at)+':',
+          'access_expired:license:'+row.id+':expires:'+dateOnly(row.expires_at)+':').first<{sent_at:string}>()
+      : null;
+    const previousSentAt = laterAccepted?.sent_at || (notification ? null : await replacedByLegacyEmail(c, row, slot));
     schedule.push({
       licenseId: row.id, name: row.name, email: row.contact, licenseKey: row.license_key,
       expiresAt: row.expires_at, provider: row.stripe_subscription_id ? "stripe" : "pix",
       reason: billingReason(slot.kind === "expired" ? "access_expired" : "manual_expiration_reminder", dedupeKey),
-      scheduledAt, status: notification?.status || (previousSentAt ? "covered" : scheduledAt > now.toISOString() ? "scheduled" : "missing"),
-      sentAt: notification?.sent_at || null, previousSentAt, nextScheduledAt: previousSentAt ? nextBillingSlotAt(scheduledAt, slot) : null,
+      scheduledAt, status: laterAccepted ? "covered" : notification?.status || (previousSentAt ? "covered" : scheduledAt > now.toISOString() ? "scheduled" : "missing"),
+      sentAt: notification?.sent_at || null, previousSentAt, nextScheduledAt: previousSentAt && !laterAccepted ? nextBillingSlotAt(scheduledAt, slot) : null,
       notificationId: notification?.id || null,
     });
   }
@@ -852,4 +863,88 @@ export async function retryFailedBillingNotification(env: AppBindings, notificat
     licenseKey: record.license_key, source: "admin",
   });
   return sent ? { sent: true } : { sent: false, reason: "Outro envio já está em andamento." };
+}
+
+export type BillingRecoveryItem = {
+  licenseId: number; expiresAt: string; dedupeKey: string; scheduledAt: string;
+  kind: "reminder" | "expired";
+  /** Explicit operator approval for a missed expired notice, up to seven days late. */
+  allowLateExpired?: boolean;
+};
+
+/** Replays one missed slot with current content, preserving provider deduplication. */
+export async function recoverBillingNotification(env: AppBindings, item: BillingRecoveryItem, now = new Date()) {
+  const c = { env };
+  const skip = (reason: string) => ({ outcome: "skipped" as const, reason });
+  if (Date.parse(item.scheduledAt) > now.getTime()) return skip("O horário deste aviso ainda não chegou.");
+  const prefix = item.kind === "expired" ? "access_expired" : "expiration_reminder";
+  const keyPrefix = `${prefix}:license:${item.licenseId}:expires:${dateOnly(item.expiresAt)}`;
+  if (!item.dedupeKey.startsWith(keyPrefix + ":") || !/:d[+-](1|2|4|7)$/.test(item.dedupeKey)) {
+    throw new Error("Plano de reprocessamento inválido.");
+  }
+  const original = await env.merlin_db.prepare("SELECT id,status,email,updated_at FROM billing_notifications WHERE dedupe_key=?")
+    .bind(item.dedupeKey).first<{id:number;status:string;email:string;updated_at:string}>();
+  if (original?.status === "sent") return skip("O provedor já aceitou este aviso.");
+  const deliveryKey = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${env.ENVIRONMENT || 'production'}:${item.dedupeKey}`)))]
+    .map(byte => byte.toString(16).padStart(2,"0")).join("");
+  const route = await env.merlin_db.prepare("SELECT provider,provider_started_at,message_id,updated_at FROM email_delivery_routes WHERE delivery_key=?")
+    .bind(deliveryKey).first<{provider:string;provider_started_at:string|null;message_id:string|null;updated_at:string}>();
+  if (original && route?.message_id) {
+    await env.merlin_db.prepare("UPDATE billing_notifications SET status='sent',sent_at=?,updated_at=?,error_message=NULL WHERE id=? AND status!='sent'")
+      .bind(route.updated_at,now.toISOString(),original.id).run();
+    await env.merlin_db.prepare("UPDATE billing_notification_attempts SET status='sent',finished_at=?,error_message=NULL WHERE notification_id=? AND status='pending'")
+      .bind(route.updated_at,original.id).run();
+    return { outcome:"reconciled" as const, reason:"Aceite confirmado no registro do provedor." };
+  }
+  const newer = await env.merlin_db.prepare("SELECT id FROM billing_notifications WHERE license_id=? AND status='sent' AND instr(dedupe_key,?)=1 AND sent_at>=? LIMIT 1")
+    .bind(item.licenseId,keyPrefix,item.scheduledAt).first();
+  if (newer) return skip("Um aviso mais recente deste vencimento já foi aceito.");
+  if ((route && route.provider !== "pending") || (original?.status === "pending" && !route)) {
+    return { outcome:"uncertain" as const, reason:"Tentativa sem confirmação; conferir o provedor antes de reenviar." };
+  }
+  const row = await env.merlin_db.prepare(`SELECT l.*,s.status AS subscription_status,
+      s.cancel_at_period_end AS subscription_cancel_at_period_end,cst.stripe_customer_id AS customer_stripe_customer_id
+    FROM licenses l LEFT JOIN subscriptions s ON s.license_id=l.id LEFT JOIN customers cst ON cst.id=l.customer_id WHERE l.id=?`)
+    .bind(item.licenseId).first<BillingLicenseRow & {status:string;contact_type:string}>();
+  if (!row || dateOnly(row.expires_at)!==dateOnly(item.expiresAt) || row.contact_type!=="email" ||
+      !["active","expired"].includes(row.status) || (original && original.email!==row.contact)) {
+    return skip("A licença, o vencimento ou o destinatário mudou.");
+  }
+  const days = localDayNumber(new Date(row.expires_at))-localDayNumber(now);
+  if (item.kind === "reminder") {
+    const eligibility = await getExpirationReminderEligibility(c,row.id,now);
+    if (!eligibility.eligible) return skip(eligibility.reason);
+  } else {
+    const oldestDay = item.allowLateExpired === true ? -7 : -2;
+    if (days < oldestDay || days > -1 || Date.parse(row.expires_at)>=now.getTime() ||
+        !["monthly_subscription","semiannual_subscription","semiannual_manual","annual_subscription","annual_manual"].includes(row.access_type || "")) {
+      return skip("A janela deste aviso terminou ou o plano mudou.");
+    }
+    const autoRenewing = row.stripe_subscription_id && !row.billing_cancel_at_period_end && !row.subscription_cancel_at_period_end &&
+      ["active","trialing"].includes(row.subscription_status || row.billing_status || "");
+    const paid = await env.merlin_db.prepare("SELECT id FROM checkout_sessions WHERE provider='mercadopago' AND scheduled_renewal_license_id=? AND payment_status='paid' AND renewal_applied_at IS NULL LIMIT 1").bind(row.id).first();
+    if (autoRenewing || paid) return skip("A renovação já está ativa ou foi paga.");
+  }
+  const notificationType = item.kind === "expired" ? "access_expired" : isStripeCancelAtPeriodEnd(row)
+    ? "stripe_cancel_expiration_reminder" : "manual_expiration_reminder";
+  const sent = await sendOnce(c, {licenseId:row.id,customerId:row.customer_id,provider:providerForManualRow(row),
+    notificationType,dedupeKey:item.dedupeKey,email:row.contact,name:row.name,
+    ctaUrl:publicAccessUrl(publicOriginFromEnv(env)),expiresAt:row.expires_at,
+    daysUntilExpiry:item.kind==="reminder"?days:null,daysSinceExpiry:item.kind==="expired"?Math.abs(days):null,
+    licenseKey:row.license_key,source:"recovery",allowUnstartedPayloadRefresh:true});
+  return sent ? {outcome:"sent" as const,reason:"Aceito pelo provedor."}
+    : {outcome:"busy" as const,reason:"Outro envio está em andamento."};
+}
+
+export async function closeInterruptedBillingAttempts(env: AppBindings, since: string, now = new Date()) {
+  const cutoff = new Date(now.getTime()-60*60*1000).toISOString();
+  const message = "Execução interrompida por limite de memória. Revisada no reprocessamento; avisos renovados, cobertos ou fora da janela não foram reenviados.";
+  await env.merlin_db.prepare(`UPDATE billing_notification_attempts SET status='failed',finished_at=?,error_message=?
+    WHERE status='pending' AND started_at>=? AND started_at<? AND notification_id IN
+      (SELECT id FROM billing_notifications WHERE notification_type IN ('manual_expiration_reminder','stripe_cancel_expiration_reminder','access_expired'))`)
+    .bind(now.toISOString(),message,since,cutoff).run();
+  await env.merlin_db.prepare(`UPDATE billing_notifications SET status='failed',updated_at=?,error_message=?
+    WHERE status='pending' AND created_at>=? AND updated_at<?
+      AND notification_type IN ('manual_expiration_reminder','stripe_cancel_expiration_reminder','access_expired')`)
+    .bind(now.toISOString(),message,since,cutoff).run();
 }

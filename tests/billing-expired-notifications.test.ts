@@ -63,6 +63,17 @@ afterEach(() => {
 });
 
 describe("billing reminder cadence", () => {
+  test.each(['missing','failed','pending'])("shows a %s old slot as covered by a later accepted expired notice", async status => {
+    const {sqlite,env,add}=setup();add(1);
+    if(status!=='missing') sqlite.prepare("INSERT INTO billing_notifications(license_id,provider,notification_type,dedupe_key,email,status,created_at,updated_at) VALUES(1,'manual','manual_expiration_reminder','expiration_reminder:license:1:expires:2026-10-09:d-4','user1@example.com',?,'2026-10-05T12:00:00Z','2026-10-05T12:00:00Z')").run(status);
+    const insert=sqlite.prepare("INSERT INTO billing_notifications(license_id,provider,notification_type,dedupe_key,email,status,sent_at,created_at,updated_at) VALUES(1,'manual','access_expired',?,'user1@example.com','sent',?,?,?)");
+    insert.run('access_expired:license:1:expires:2026-09-09:d+2','2026-10-10T12:00:00Z','2026-10-10T12:00:00Z','2026-10-10T12:00:00Z');
+    expect((await getBillingNotificationsDashboard(env,'2026-10-05',new Date('2026-10-10T13:00:00Z'))).schedule[0].status).toBe(status);
+    insert.run('access_expired:license:1:expires:2026-10-09:d+2','2026-10-10T12:00:00Z','2026-10-10T12:00:00Z','2026-10-10T12:00:00Z');
+    expect((await getBillingNotificationsDashboard(env,'2026-10-05',new Date('2026-10-10T13:00:00Z'))).schedule[0]).toMatchObject({status:'covered',previousSentAt:'2026-10-10T12:00:00Z',nextScheduledAt:null});
+    if(status!=='missing') expect(sqlite.prepare("SELECT status FROM billing_notifications WHERE notification_type='manual_expiration_reminder'").get()).toEqual({status});
+    sqlite.close();
+  });
   test("sends four reminders and two expired notices in São Paulo time, once per slot", async () => {
     vi.useFakeTimers();
     const { sqlite, env, add } = setup();
