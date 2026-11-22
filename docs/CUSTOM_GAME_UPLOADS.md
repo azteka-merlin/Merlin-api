@@ -112,10 +112,15 @@ user and game ID, and expire seven days after creation.
   immutable parts are present, then writes the v4 index and returns the manifest
   key. Retries resume at the last committed batch. The index is published only
   after validation and all parts are complete.
-- `POST /folder/complete`: existing manifest payload, plus optional `sessionId`.
-  For session uploads, all reserved objects must be completed and correspond
-  exactly to the submitted keys, sizes, and hashes. The finalizing session locks
-  the manifest ID; retries with that same ID can finish after response loss.
+- `POST /folder/complete`: legacy one-shot manifest payload, plus optional
+  `sessionId`. Its request body is capped at 4 MiB, including when
+  `Content-Length` is absent; larger manifests must use metadata batches. This
+  keeps stale Admin bundles from recreating the Worker memory spike. Existing
+  stored v1-v3 manifests remain readable. For session uploads through this
+  compatibility route, all reserved objects must be completed and correspond
+  exactly to the submitted keys, sizes, and hashes. The finalizing session
+  locks the manifest ID; retries with that same ID can finish after response
+  loss.
 - `POST /sessions/:id/cancel`: marks an open session cancelled, aborts its
   incomplete multiparts, and deletes only objects owned by that session. A
   finalizing session can be discarded after ten minutes only when its manifest
@@ -146,12 +151,16 @@ They never include S3 credentials, signed URLs, or file contents.
 
 Run `npx vitest run src/lib/custom-game-metadata-finalization.test.ts` to exercise
 the real Hono upload/finalization handlers with SQLite as a D1-compatible local
-database and an in-memory R2 fake. On Node 22, 277,000 paths completed in 5.4 s
-with 739 metadata batches, 24 finalization requests and 39.6 MB total request
-JSON; 500,000 paths completed in 10.5 s with 1,333 batches, 42 finalization
-requests and 71.4 MB of request JSON. The harness also streams both Launcher
-manifest contracts and verifies cleanup, replay recovery and path collisions.
-Boundary-sampled Node RSS reached about 580 MB and 1.01 GB, respectively; the
-local harness retains fake R2 objects and SQLite state in process memory. These
-timings and memory samples do not measure Cloudflare Worker CPU/memory or real
-R2/D1 latency and must not be used as production throughput estimates.
+database and an in-memory R2 fake. On Node 22, a rerun completed 277,000 paths
+in 5.3 s with 739 metadata batches, 24 finalization requests and 39.6 MB total
+request JSON; 500,000 paths completed in 10.3 s with 1,333 batches, 42
+finalization requests and 71.4 MB of request JSON. Sampled Node RSS peaked at
+461 MB and 778 MB; sampled Node heap peaked at 157 MB and 263 MB. The harness
+also streams both Launcher manifest contracts and verifies cleanup, replay
+recovery and path collisions. It retains fake R2 objects and SQLite state in
+the Node process, so these memory values describe only the local harness.
+Cloudflare's current Worker isolate ceiling is 128 MB; this benchmark did not
+measure Worker memory in production or Miniflare. Per-request Worker work is
+bounded to 32 metadata batches and 400 distinct objects during finalization,
+with each metadata request limited to 256 KiB. These timings do not predict
+production R2/D1 latency or throughput.

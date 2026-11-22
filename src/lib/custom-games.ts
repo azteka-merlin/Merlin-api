@@ -8,7 +8,8 @@ import { beginGameUploadFinalization, completeGameMultipart, finishGameUploadFin
 import { metadataFromRow, readCustomGameMetadata, type MetadataRow } from "./custom-game-metadata";
 import { ensureGameVersion, gameVersionInsertStatement, getLegacyGamePackage, resolveGamePackage,
   registerGameVersionRoutes, findGameVersion, cleanupRetiredGameVersions } from "./custom-game-versions";
-import { registerCustomGameIntegrityRoutes, enqueueGameIntegrity, getIntegrityManifest, ensureShardedIntegrityBaseline, integrityManifestKey, integrityJobKey, integrityJobId, readJob, writeJob } from "./custom-game-integrity";
+import { completedIntegrityJobMatchesSource, registerCustomGameIntegrityRoutes, enqueueGameIntegrity, getIntegrityManifest,
+  ensureShardedIntegrityBaseline, integrityManifestKey, integrityJobKey, integrityJobId, readJob, writeJob } from "./custom-game-integrity";
 import { consumeCloudflareIntegrityBatch, type IntegrityQueueMessage } from "./custom-game-cloudflare-indexer";
 import { folderManifestObjectKeys, putImmutableFolderManifest, referencedGameFileKeys } from "./custom-game-package-lifecycle";
 import { readShardedFolderIndex, streamShardedFolderManifest } from "./custom-game-sharded-download";
@@ -25,6 +26,10 @@ const MAX_NEW_BUNDLE_SIZE = 200 * 1024 * 1024;
 const MAX_BUNDLE_MEMBER_SIZE = 200 * 1024 * 1024;
 const MAX_DIRECT_FILE_SIZE = 32 * 1024 * 1024;
 const MAX_IMAGE_SIZE = 8 * 1024 * 1024;
+// The legacy Admin endpoint submits every folder entry in one JSON body.
+// Keep it available for small uploads, but never let a stale panel recreate
+// the large single-request Worker memory spike. New folders use metadata batches.
+const MAX_LEGACY_FOLDER_COMPLETE_BYTES = 4 * 1024 * 1024;
 const MAX_RANGE_SIZE = 64 * 1024 * 1024;
 const MAX_FOLDER_RANGE_SIZE = 256 * 1024 * 1024;
 const MAX_FOLDER_MANIFEST_SIZE = MAX_FOLDER_MANIFEST_BYTES;
@@ -61,8 +66,37 @@ type BundleMember = { path: string; sizeBytes: number; sha256: string };
 type FolderBundle = { id: string; key: string; sizeBytes: number; sha256: string; etag?: string; files: BundleMember[] };
 export type FolderManifest = { version: 1 | 2 | 3; files: FolderFile[]; bundles?: FolderBundle[]; totalSizeBytes: number };
 
-function fail(message: string, status: 400 | 404 | 409 = 400): never {
+function fail(message: string, status: 400 | 404 | 409 | 413 = 400): never {
   throw new HTTPException(status, { message });
+}
+
+async function readLegacyFolderCompleteBody(c: AppContext) {
+  const declared = c.req.header("content-length");
+  if (declared && (!/^\d+$/.test(declared) || Number(declared) > MAX_LEGACY_FOLDER_COMPLETE_BYTES)) {
+    fail("Este painel enviou um manifesto grande demais em uma única solicitação. Atualize o Admin para continuar com lotes.", 413);
+  }
+  const body = c.req.raw.body;
+  if (!body) fail("Manifesto de pasta obrigatório.");
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (true) {
+      const next = await reader.read();
+      if (next.done) break;
+      size += next.value.byteLength;
+      if (size > MAX_LEGACY_FOLDER_COMPLETE_BYTES) {
+        await reader.cancel().catch(() => {});
+        fail("Este painel enviou um manifesto grande demais em uma única solicitação. Atualize o Admin para continuar com lotes.", 413);
+      }
+      chunks.push(next.value);
+    }
+  } finally { reader.releaseLock(); }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  try { return JSON.parse(new TextDecoder().decode(bytes)); }
+  catch { fail("Manifesto de pasta inválido."); }
 }
 
 function validPackageKey(value: unknown, packageType: "zip" | "folder"): string {
@@ -251,13 +285,13 @@ async function inspectFolderObjects(bucket: R2Bucket, gameId: string,
   if (expectedIndex < objects.length) fail("Um ou mais arquivos enviados estão incompletos.", 409);
 }
 
-async function deletePackage(c: AppContext, packageType: "zip" | "folder", key: string) {
+async function deletePackage(c: AppContext, packageType: "zip" | "folder", key: string, maxManifestBytes?: number) {
   if (!key || DRAFT_KEY_PATTERN.test(key)) return;
   if (packageType === "zip") return c.env.CUSTOM_GAMES.delete(key);
   const sharded = await readShardedFolderIndex(c.env, key);
   if (sharded) {
     const keys = Object.values(sharded.objects).map(ref => ref.key);
-    const shared = await referencedGameFileKeys(c.env, keys, { excludingManifestKey: key });
+    const shared = await referencedGameFileKeys(c.env, keys, { excludingManifestKey: key, maxManifestBytes });
     const unique = keys.filter(member => !shared.has(member));
     for (let index = 0; index < unique.length; index += 1000) await c.env.CUSTOM_GAMES.delete(unique.slice(index, index + 1000));
     for (let index = 0; index < sharded.parts.length; index += 1000) {
@@ -268,13 +302,14 @@ async function deletePackage(c: AppContext, packageType: "zip" | "folder", key: 
   }
   const object = await c.env.CUSTOM_GAMES.get(key);
   if (!object) return;
+  if (maxManifestBytes !== undefined && object.size > maxManifestBytes) fail("Manifesto legado grande demais para a limpeza automática; os arquivos foram preservados.", 409);
   let manifest: FolderManifest | null = null;
   try {
     manifest = await object.json<FolderManifest>();
   } catch { /* Delete the manifest even if its contents are malformed. */ }
   if (manifest) {
     const keys = folderManifestObjectKeys(manifest);
-    const shared = await referencedGameFileKeys(c.env, keys, { excludingManifestKey: key });
+    const shared = await referencedGameFileKeys(c.env, keys, { excludingManifestKey: key, maxManifestBytes });
     const unique = keys.filter(member => !shared.has(member));
     const batches = Array.from({ length: Math.ceil(unique.length / 1000) }, (_, index) =>
       unique.slice(index * 1000, (index + 1) * 1000));
@@ -372,8 +407,19 @@ export async function consumeCustomGameIndexQueue(batch: MessageBatch<IntegrityQ
 
 export async function cleanupCustomGamePackages(env: AppBindings) {
   const c = { env } as AppContext;
-  return cleanupRetiredGameVersions(env, async version => deletePackage(c, version.packageType, version.archiveKey), {
+  return cleanupRetiredGameVersions(env, async version => deletePackage(c, version.packageType, version.archiveKey, 2 * 1024 * 1024), {
     canDelete: async version => {
+      // A legacy JSON document can expand several times beyond its stored size.
+      // Never load it into the same 128 MiB invocation as billing notifications.
+      const baselineKey = await integrityManifestKey(version.id, version.archiveKey);
+      const [sourceHead, baselineHead] = await Promise.all([
+        version.packageType === "folder" ? env.CUSTOM_GAMES.head(version.archiveKey) : null,
+        env.CUSTOM_GAMES.head(baselineKey),
+      ]);
+      if ([sourceHead, baselineHead].some(object => object && object.size > 2 * 1024 * 1024)) {
+        console.warn("[CustomGamesVersions] large-legacy-cleanup-deferred", { gameId: version.id });
+        return false;
+      }
       const jobObject = await env.CUSTOM_GAMES.get(await integrityJobKey(env, version.id, version.archiveKey));
       if (jobObject) {
         const job = await jobObject.json<{ status: string }>();
@@ -381,8 +427,18 @@ export async function cleanupCustomGamePackages(env: AppBindings) {
       }
       const snapshot = { id: version.id, archive_key: version.archiveKey, package_type: version.packageType,
         archive_size: version.archiveSize, published: 1 };
-      if (version.packageType === "folder" && await readShardedFolderIndex(env, version.archiveKey)) {
-        return ensureShardedIntegrityBaseline(env, snapshot);
+      if (version.packageType === "folder") {
+        const sharded = await readShardedFolderIndex(env, version.archiveKey);
+        const keys = sharded ? Object.values(sharded.objects).map(ref => ref.key)
+          : folderManifestObjectKeys(await loadFolderManifest(c, version.archiveKey));
+        // Validate references before claiming the version: a deferred legacy
+        // manifest must not leave a healthy package in the deleting state.
+        try { await referencedGameFileKeys(env, keys, {excludingManifestKey:version.archiveKey,maxManifestBytes:2*1024*1024}); }
+        catch (error) {
+          if (error instanceof HTTPException && error.message.includes("legado grande")) return false;
+          throw error;
+        }
+        if (sharded) return ensureShardedIntegrityBaseline(env, snapshot);
       }
       // Keep the small integrity baseline after removing obsolete download objects.
       return Boolean(await getIntegrityManifest(c, snapshot, integrityDependencies));
@@ -505,7 +561,10 @@ async function pendingGameStatus(c: AppContext, row: GameRow) {
     readJob(c.env, await integrityJobId(row.id, data.archiveKey)),
   ]);
   const sourceMatches = Boolean(source && source.etag === row.pending_source_etag && source.size === data.archiveSize);
-  const ready = sourceMatches && sidecar?.customMetadata?.sourceEtag === row.pending_source_etag;
+  const completedJobMatches = completedIntegrityJobMatchesSource(job?.job, row.id, data.archiveKey,
+    row.pending_source_etag || "", data.archiveSize);
+  const ready = sourceMatches && Boolean(sidecar) &&
+    (sidecar?.customMetadata?.sourceEtag === row.pending_source_etag || completedJobMatches);
   const indexStatus = ready ? "ready" : !sourceMatches ? "failed"
     : job?.job.status === "failed" || job?.job.status === "cancelled" ? "failed"
       : job?.job.status === "processing" ? "processing" : "queued";
@@ -745,8 +804,8 @@ export function registerCustomGamesRoutes(app: Hono<{ Bindings: AppBindings }>) 
 
   app.post("/panel-api/custom-games/upload/folder/complete", async c => {
     const admin = await requireAdminSession(c, { mutate: true });
-    const body = await c.req.json<{ gameId?: string; manifestId?: string; sessionId?: string; files?: { id?: string; path?: string; key?: string; sizeBytes?: number; etag?: string; sha256?: string }[];
-      bundles?: { id?: string; key?: string; sizeBytes?: number; sha256?: string; etag?: string; files?: { path?: string; sizeBytes?: number; sha256?: string }[] }[] }>();
+    const body = await readLegacyFolderCompleteBody(c) as { gameId?: string; manifestId?: string; sessionId?: string; files?: { id?: string; path?: string; key?: string; sizeBytes?: number; etag?: string; sha256?: string }[];
+      bundles?: { id?: string; key?: string; sizeBytes?: number; sha256?: string; etag?: string; files?: { path?: string; sizeBytes?: number; sha256?: string }[] }[] };
     const gameId = validGameId(body.gameId);
     const manifestId = String(body.manifestId || crypto.randomUUID());
     if (!GAME_ID_PATTERN.test(manifestId)) fail("Identificador do pacote inválido.");

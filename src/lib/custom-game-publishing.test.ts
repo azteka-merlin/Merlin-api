@@ -170,6 +170,52 @@ describe("publishing complete game packages safely", () => {
     const catalogAfter = await (await h.app.request("http://localhost/api/custom-games", { headers: protocol }, h.env)).json() as any;
     expect(catalogAfter.games[0]).toMatchObject({ name: "New Game", archiveKey: newKey });
   });
+  it("recognizes a staged ZIP as ready when its completed job proves the source but sidecar metadata is absent", async () => {
+    const h = harness();
+    const form = new FormData(); form.set("gameId", id); form.set("name", "Test Game"); form.set("published", "true");
+    form.set("archiveKey", newKey); form.set("packageType", "zip");
+    expect((await h.app.request("http://localhost/panel-api/custom-games/stage-zip", { method: "POST", body: form }, h.env)).status).toBe(200);
+
+    h.index(newKey);
+    const sidecarKey = `${id}/integrity/${sha(id + newKey)}.json`;
+    h.objects.get(sidecarKey)!.customMetadata = undefined;
+    const source = h.objects.get(newKey)!;
+    const jobId = sha(id + newKey);
+    const job = { id: jobId, gameId: id, gameName: "Test Game", archiveKey: newKey, packageType: "zip" as const,
+      status: "completed" as const, phase: "completed" as const, processedBytes: source.data.length,
+      totalBytes: source.data.length, processedFiles: 1, totalFiles: 1, attempts: 0, sourceEtag: source.etag,
+      sourceSize: source.data.length, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+      indexedAt: new Date().toISOString(), fileCount: 1 };
+    h.store(`_integrity-jobs/production/${jobId}.json`, JSON.stringify(job));
+
+    const admin = await (await h.app.request("http://localhost/panel-api/custom-games", {}, h.env)).json() as any;
+    expect(admin.games[0].pendingPackage).toMatchObject({ indexStatus: "ready", publishRequested: true });
+    const indexing = await (await h.app.request("http://localhost/panel-api/custom-games/indexing", {}, h.env)).json() as any;
+    expect(indexing.games[0]).toMatchObject({ name: "Test Game", indexStatus: "ready", fileCount: 1 });
+    expect(indexing.jobs[0]).toMatchObject({ status: "completed", gameName: "Test Game", fileCount: 1 });
+  });
+  it("does not trust a completed job whose source ETag differs from the staged ZIP", async () => {
+    const h = harness();
+    const form = new FormData(); form.set("gameId", id); form.set("name", "Test Game"); form.set("published", "true");
+    form.set("archiveKey", newKey); form.set("packageType", "zip");
+    expect((await h.app.request("http://localhost/panel-api/custom-games/stage-zip", { method: "POST", body: form }, h.env)).status).toBe(200);
+
+    h.index(newKey);
+    h.objects.get(`${id}/integrity/${sha(id + newKey)}.json`)!.customMetadata = undefined;
+    const source = h.objects.get(newKey)!;
+    const jobId = sha(id + newKey);
+    const job = { id: jobId, gameId: id, gameName: "Test Game", archiveKey: newKey, packageType: "zip" as const,
+      status: "completed" as const, phase: "completed" as const, processedBytes: source.data.length,
+      totalBytes: source.data.length, processedFiles: 1, totalFiles: 1, attempts: 0, sourceEtag: "stale-etag",
+      sourceSize: source.data.length, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+      indexedAt: new Date().toISOString(), fileCount: 1 };
+    h.store(`_integrity-jobs/production/${jobId}.json`, JSON.stringify(job));
+
+    const admin = await (await h.app.request("http://localhost/panel-api/custom-games", {}, h.env)).json() as any;
+    expect(admin.games[0].pendingPackage.indexStatus).toBe("queued");
+    const indexing = await (await h.app.request("http://localhost/panel-api/custom-games/indexing", {}, h.env)).json() as any;
+    expect(indexing.games[0].indexStatus).toBe("missing");
+  });
   it("publishes only the ready games in a bulk confirmation and reports other failures", async () => {
     const h = harness();
     const secondId = "40000000-0000-4000-8000-000000000010";

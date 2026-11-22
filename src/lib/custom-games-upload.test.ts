@@ -136,6 +136,24 @@ describe("direct custom-game file upload", () => {
 });
 
 describe("hybrid folder manifest", () => {
+  it("bounds legacy one-shot folder metadata even when Content-Length is absent", async () => {
+    const app = new Hono<{ Bindings: AppBindings }>();
+    registerCustomGamesRoutes(app);
+    const env = { CUSTOM_GAMES: {} } as unknown as AppBindings;
+    let chunk = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (chunk++ === 5) { controller.close(); return; }
+        controller.enqueue(new Uint8Array(1024 * 1024));
+      },
+    });
+    const response = await app.request("http://localhost/panel-api/custom-games/upload/folder/complete", {
+      method: "POST", headers: { "content-type": "application/json" }, body: body as any, duplex: "half",
+    } as any, env);
+    expect(response.status).toBe(413);
+    expect(await response.text()).toMatch(/manifesto grande demais em uma única solicitação/i);
+  });
+
   it("checks only the stored objects and records bundled members for the Launcher", async () => {
     const gameId = "00000000-0000-4000-8000-000000000000";
     const bundleKey = `${gameId}/files/00000000-0000-4000-8000-000000000002`;

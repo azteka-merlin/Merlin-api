@@ -25,7 +25,7 @@ export type IntegrityFile = { path: string; sizeBytes: number; sha256: string; z
 export type IntegrityManifest = { version: 1; gameId: string; archiveKey: string; totalSizeBytes: number;
   files: IntegrityFile[]; archiveSha256?: string; sourceEtag?: string; sourceSize?: number; indexedAt?: string };
 export type IntegrityGame = { id: string; name?: string; archive_key: string; archive_size: number;
-  package_type?: "zip" | "folder"; published?: number };
+  package_type?: "zip" | "folder"; published?: number; pending_archive_key?: string | null; pending_source_etag?: string | null };
 type FolderFile = { path: string; key: string; sizeBytes: number; sha256?: string; etag?: string };
 type FolderManifest = { version: number; totalSizeBytes: number; files: FolderFile[];
   bundles?: { files: { path: string; sizeBytes: number; sha256: string }[] }[] };
@@ -45,6 +45,13 @@ export type IntegrityJob = { id: string; gameId: string; gameName: string; archi
   sourceEtag: string; sourceSize: number; createdAt: string; updatedAt: string; indexedAt?: string; fileCount?: number;
   error?: string; leaseToken?: string; leaseExpiresAt?: string; completedLeaseHash?: string;
   queueGeneration?: string; queueCursor?: number; queuePlanKey?: string };
+
+export function completedIntegrityJobMatchesSource(job: IntegrityJob | undefined, gameId: string, archiveKey: string,
+  sourceEtag: string, sourceSize: number): boolean {
+  return Boolean(job?.status === "completed" && job.gameId === gameId && job.archiveKey === archiveKey &&
+    job.sourceEtag === sourceEtag && job.sourceSize === sourceSize && job.fileCount !== undefined && job.fileCount > 0 &&
+    job.processedFiles === job.fileCount && job.totalFiles === job.fileCount && job.processedBytes === job.totalBytes);
+}
 
 function fail(message: string, status: 400 | 401 | 403 | 404 | 409 | 413 | 416 | 503 = 400): never {
   throw new HTTPException(status, { message });
@@ -392,13 +399,44 @@ async function failExpiredJob(c: AppContext, record: { job: IntegrityJob; etag: 
 export function registerCustomGameIntegrityRoutes(app: Hono<{ Bindings: AppBindings }>, deps: IntegrityDependencies) {
   async function indexingStatus(c: AppContext) {
     const [listed, rows, worker] = await Promise.all([listJobs(c.env),
-      c.env.merlin_db.prepare("SELECT id,name,archive_key,archive_size,package_type,published FROM custom_games WHERE deleted_at IS NULL ORDER BY name COLLATE NOCASE").all<IntegrityGame>(),
+      c.env.merlin_db.prepare("SELECT id,name,archive_key,archive_size,package_type,published,pending_archive_key,pending_source_etag FROM custom_games WHERE deleted_at IS NULL ORDER BY name COLLATE NOCASE").all<IntegrityGame>(),
       c.env.CUSTOM_GAMES.head(lastSeenKey(c.env))]);
     const lookup = new Map(listed.map(job => [job.id, job]));
+    const jobs = [...listed];
     const games = [];
     // Inspect small sidecar metadata; existing folder hashes are indexed once
     // without re-reading their data objects.
     for (const game of rows.results) {
+      const pendingKey = game.pending_archive_key;
+      if (pendingKey && pendingKey.startsWith(`${game.id}/archives/`) && pendingKey.endsWith(".zip") && game.pending_source_etag) {
+        const pendingId = await integrityJobId(game.id, pendingKey);
+        const [source, pendingMeta, pendingRecord] = await Promise.all([
+          c.env.CUSTOM_GAMES.head(pendingKey),
+          c.env.CUSTOM_GAMES.head(await integrityManifestKey(game.id, pendingKey)),
+          readJob(c.env, pendingId),
+        ]);
+        const pendingJob = pendingRecord?.job;
+        if (pendingJob) {
+          const listedPending = lookup.get(pendingId);
+          if (listedPending) listedPending.gameName = game.name || pendingJob.gameName;
+          else {
+            const visible = { ...publicJob(pendingJob), gameName: game.name || pendingJob.gameName };
+            jobs.push(visible); lookup.set(pendingId, visible);
+          }
+        }
+        const sourceMatches = Boolean(source && source.etag === game.pending_source_etag);
+        const completedJobMatches = sourceMatches && completedIntegrityJobMatchesSource(pendingJob, game.id,
+          pendingKey, game.pending_source_etag, source!.size);
+        const ready = sourceMatches && Boolean(pendingMeta) &&
+          (pendingMeta?.customMetadata?.sourceEtag === game.pending_source_etag || completedJobMatches);
+        const indexStatus = ready ? "ready" : !sourceMatches ? "failed"
+          : pendingJob?.status === "queued" || pendingJob?.status === "processing" ? pendingJob.status
+            : pendingJob?.status === "failed" || pendingJob?.status === "cancelled" ? "failed" : "missing";
+        games.push({ id: game.id, name: game.name || game.id, packageType: "zip", indexStatus,
+          ...(ready && pendingJob?.indexedAt ? { indexedAt: pendingJob.indexedAt } : {}),
+          ...(ready && pendingJob?.fileCount !== undefined ? { fileCount: pendingJob.fileCount } : {}) });
+        continue;
+      }
       const id = await integrityJobId(game.id, game.archive_key);
       const job = lookup.get(id);
       let meta = await c.env.CUSTOM_GAMES.head(await integrityManifestKey(game.id, game.archive_key));
@@ -422,7 +460,7 @@ export function registerCustomGameIntegrityRoutes(app: Hono<{ Bindings: AppBindi
       if (status === "ready") summary.completed++;
       else if (status === "queued" || status === "processing" || status === "failed" || status === "missing") summary[status]++;
     }
-    return c.json({ success: true, summary, jobs: listed.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)), games,
+    return c.json({ success: true, summary, jobs: jobs.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)), games,
       workerConfigured: Boolean(c.env.CUSTOM_GAME_INDEX_QUEUE || c.env.CUSTOM_GAME_INDEXER_SECRET),
       executionMode: c.env.CUSTOM_GAME_INDEX_QUEUE ? "cloudflare-queues" : "external",
       workerLastSeenAt: worker?.customMetadata?.at || null }, 200, { "cache-control": "private, no-store" });

@@ -31,7 +31,7 @@ export function folderManifestObjectKeys(value: unknown): string[] {
 
 /** Only small manifests are read. Data objects and integrity sidecars stay untouched. */
 export async function referencedGameFileKeys(env: AppBindings, candidates: Iterable<string>,
-  { excludingManifestKey = "", gameId }: { excludingManifestKey?: string; gameId?: string } = {}): Promise<Set<string>> {
+  { excludingManifestKey = "", gameId, maxManifestBytes = MAX_MANIFEST_BYTES }: { excludingManifestKey?: string; gameId?: string; maxManifestBytes?: number } = {}): Promise<Set<string>> {
   const remaining = new Set(candidates);
   const referenced = new Set<string>();
   if (!remaining.size) return referenced;
@@ -50,6 +50,8 @@ export async function referencedGameFileKeys(env: AppBindings, candidates: Itera
     .bind(excludingManifestKey, gameId || null, gameId || null).all<{ archive_key: string }>();
   for (const { archive_key: key } of rows.results) {
     if (!MANIFEST_KEY.test(key)) fail("Uma versão referenciada possui manifesto inválido; a limpeza foi interrompida.");
+    const head = await env.CUSTOM_GAMES.head(key);
+    if (head && head.size > maxManifestBytes) fail("Manifesto legado grande demais para a limpeza automática; os arquivos foram preservados.");
     let sharded;
     try { sharded = await readShardedFolderIndex(env, key); }
     catch { fail("Não foi possível ler uma versão ainda referenciada; a limpeza foi interrompida."); }
@@ -59,7 +61,7 @@ export async function referencedGameFileKeys(env: AppBindings, candidates: Itera
       continue;
     }
     const object = await env.CUSTOM_GAMES.get(key);
-    if (!object || object.size > MAX_MANIFEST_BYTES) fail("Não foi possível ler uma versão ainda referenciada; a limpeza foi interrompida.");
+    if (!object || object.size > maxManifestBytes) fail("Não foi possível ler uma versão ainda referenciada; a limpeza foi interrompida.");
     let contents: unknown;
     try { contents = await object.json(); } catch { fail("Uma versão referenciada possui manifesto inválido; a limpeza foi interrompida."); }
     for (const member of folderManifestObjectKeys(contents)) if (remaining.delete(member)) referenced.add(member);
