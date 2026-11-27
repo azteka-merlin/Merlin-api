@@ -314,10 +314,32 @@ export class PublicCatalogRoute extends OpenAPIRoute {
       `).bind(...values, limit + 1, (query.page - 1) * limit).all<CatalogRow>();
       items = rows.results || [];
     } else {
+      const normalizedSearch = normalizedName(search);
+      const namePattern = normalizedSearch ? `%${normalizedSearch}%` : "";
+      const appIdPattern = /^\d+$/.test(search) ? `${search}%` : "";
+      const localMatches = (await c.env.merlin_db.prepare(`
+        SELECT g.app_id
+        FROM catalog_games g
+        LEFT JOIN catalog_game_metadata m ON m.app_id = g.app_id
+        WHERE (g.normalized_name LIKE ? OR g.app_id LIKE ?)
+          ${query.category ? "AND COALESCE(m.category, 'reviewing') = ?" : ""}
+        ORDER BY CASE
+          WHEN g.app_id = ? THEN 0
+          WHEN g.normalized_name = ? THEN 1
+          WHEN g.normalized_name LIKE ? THEN 2
+          ELSE 3 END,
+          g.name COLLATE NOCASE
+        LIMIT ?
+      `).bind(namePattern, appIdPattern, ...(query.category ? [query.category] : []),
+        search, normalizedSearch, `${normalizedSearch}%`, SEARCH_CANDIDATE_LIMIT)
+        .all<{ app_id: string }>()).results || [];
       const discovered = await searchGamesForCatalog(c, search, SEARCH_CANDIDATE_LIMIT);
-      if (discovered.length) {
-        await upsertCatalogGames(c, discovered);
-        const orderedAppIds = [...new Set(discovered.map((game) => game.appId))];
+      if (discovered.length) await upsertCatalogGames(c, discovered);
+      const orderedAppIds = [...new Set([
+        ...localMatches.map(game => game.app_id),
+        ...discovered.map(game => game.appId),
+      ])];
+      if (orderedAppIds.length) {
         const placeholders = orderedAppIds.map(() => "?").join(", ");
         const found = (await c.env.merlin_db.prepare(`
           SELECT g.app_id, g.name, g.cover_url, COALESCE(m.category, 'reviewing') AS category, COALESCE(a.available_in_merlin, 0) AS available_in_merlin, m.release_date
@@ -326,8 +348,6 @@ export class PublicCatalogRoute extends OpenAPIRoute {
         `).bind(...orderedAppIds, ...(query.category ? [query.category] : [])).all<CatalogRow>()).results || [];
         const byAppId = new Map(found.map((game) => [game.app_id, game]));
         items = dedupeCatalogRows(orderedAppIds.map((appId) => byAppId.get(appId)).filter((game): game is CatalogRow => Boolean(game)), limit);
-      } else {
-        items = [];
       }
     }
     return c.json({
