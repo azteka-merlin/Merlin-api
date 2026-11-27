@@ -124,14 +124,14 @@ async function fetchWithTimeout(
 	}
 }
 
-export async function resolveSteamGameByAppId(value: string): Promise<SearchItem | null> {
+export async function resolveSteamGameByAppId(value: string, { allowMissingCover = false } = {}): Promise<SearchItem | null> {
 	const appId = String(value || "").trim();
 	if (!/^\d+$/.test(appId)) return null;
 
 	const now = Date.now();
 	const cached = steamDetailsCache.get(appId);
 	if (cached && cached.expiresAt > now) {
-		return cached.type === "game" && cached.name && cached.coverUrl
+		return cached.type === "game" && cached.name && (cached.coverUrl || allowMissingCover)
 			? {
 				appId,
 				name: cached.name,
@@ -179,7 +179,7 @@ export async function resolveSteamGameByAppId(value: string): Promise<SearchItem
 			coverSource,
 		});
 
-		return type === "game" && name && coverUrl
+		return type === "game" && name && (coverUrl || allowMissingCover)
 			? { appId, name, coverUrl, coverSource }
 			: null;
 	} catch (error) {
@@ -779,6 +779,31 @@ async function upsertGamesCatalogItems(c: AppContext, items: GamesCatalogUpsertI
 		));
 
 	await c.env.merlin_db.batch(statements);
+}
+
+export async function registerInstalledGameInCatalog(c: AppContext, appId: string): Promise<boolean> {
+	const existing = await c.env.merlin_db
+		.prepare("SELECT app_id FROM games_catalog WHERE app_id = ? LIMIT 1")
+		.bind(appId)
+		.first<{ app_id: string }>();
+	if (existing) return true;
+
+	// The launcher supplies only the App ID. Resolve the name on the server so a
+	// client cannot replace catalog names with a local page title or link slug.
+	const steamGame = await resolveSteamGameByAppId(appId, { allowMissingCover: true });
+	const game = steamGame || (await searchDepotbox(c.env as GameSearchEnv, appId, 4, true)).items
+		.find(item => item.appId === appId);
+	if (!game) return false;
+
+	await c.env.merlin_db.prepare(`
+		INSERT INTO games_catalog (
+			app_id, name, type, cover_url, cover_source, tags_json, nsfw, drm,
+			added_at, updated_at, catalog_source, catalog_synced_at
+		) VALUES (?, ?, 'game', ?, ?, '[]', 0, 0, NULL, NULL, ?, ?)
+		ON CONFLICT(app_id) DO NOTHING
+	`).bind(appId, game.name, game.coverUrl, game.coverSource,
+		steamGame ? "steam" : "depotbox", new Date().toISOString()).run();
+	return true;
 }
 
 export async function searchGamesForCatalog(c: AppContext, searchTerm: string, limit: number): Promise<SearchItem[]> {

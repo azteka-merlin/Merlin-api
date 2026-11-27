@@ -15,7 +15,7 @@ import { FixesCatalogRoute } from "./endpoints/fixes-catalog";
 import { FixesDownloadRoute } from "./endpoints/fixes-download";
 import { FixesVoteRoute } from "./endpoints/fixes-vote";
 import { registerFixImportRoutes, processFixImportQueue } from './lib/fix-import';
-import { GamesSearchRoute } from "./endpoints/games-search";
+import { GamesSearchRoute, registerInstalledGameInCatalog } from "./endpoints/games-search";
 import { dispatchGameImageImport, getGameImageImportProgress } from "./lib/game-image-import";
 import { consumeGameImages, enqueueGameImage, isGameImageStorageThrottled, listGameImageDashboard, listGameImages, listProcessingGameImages, queueGameImageInBackground, refreshGameImageDashboardHistory, serveGameImage, syncLegacyWaitingIndex, validImageAppId, type GameImageMessage } from "./lib/game-images";
 import { PublicCatalogConsultRoute } from "./endpoints/public-catalog-consult";
@@ -4368,6 +4368,12 @@ app.get('/api/games/catalog-cache',async c=>{
 });
 openapi.get("/api/version", VersionRoute);
 openapi.post("/api/games/search", GamesSearchRoute);
+app.post("/api/games/catalog/installed", bodyLimit({ maxSize: 256 }), async c => {
+  await requireLauncherSearchLicense(c);
+  const { appId } = parseBody(z.object({ appId: z.string().regex(/^\d+$/).max(20) }), await c.req.json());
+  const registered = await registerInstalledGameInCatalog(c, appId);
+  return c.json({ success: true, registered });
+});
 const gameImageReportLimit = bodyLimit({ maxSize: 2048 });
 const gameImageReportSchema = z.object({ sourceUrl: z.string().max(600).optional() });
 const gameImageAppIdSchema = z.string().refine(validImageAppId, "AppID inválido.");
