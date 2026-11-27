@@ -1,4 +1,5 @@
 const RECHECK_MS = 5 * 60_000;
+export const HUBCAP_REQUEST_COOLDOWN_MS = 10_000;
 
 // 06:00 UTC is after midnight in both EST and EDT. If quota is still
 // exhausted after that, keep checking periodically until the API permits it.
@@ -15,6 +16,22 @@ const STATS_URL = "https://hubcapmanifest.com/api/v1/user/stats";
 async function fingerprint(token: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
   return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+export async function reserveHubcapRequest(db: D1Database, token: string, now = Date.now()): Promise<boolean> {
+  try {
+    const key = await fingerprint(token);
+    const result = await db.prepare(`
+      INSERT INTO hubcap_request_cooldown (key_hash, next_allowed_at) VALUES (?, ?)
+      ON CONFLICT(key_hash) DO UPDATE SET next_allowed_at = excluded.next_allowed_at
+      WHERE hubcap_request_cooldown.next_allowed_at <= ?
+    `).bind(key, now + HUBCAP_REQUEST_COOLDOWN_MS, now).run();
+    // This table has no triggers, so one changed row means this request won.
+    return result.meta.changes === 1;
+  } catch (error) {
+    console.warn({ event: "manifest_source_skipped", source: "hubcap", reason: "cooldown_check_failed", detail: error instanceof Error ? error.message : "unknown" });
+    return false;
+  }
 }
 
 export async function hubcapQuotaAllows(db: D1Database, token: string): Promise<boolean> {

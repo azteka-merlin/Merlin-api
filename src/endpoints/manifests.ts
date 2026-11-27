@@ -1,7 +1,7 @@
 import { OpenAPIRoute } from "chanfana";
 import { HTTPException } from "hono/http-exception";
 import { queueGameImageInBackground } from "../lib/game-images";
-import { hubcapQuotaAllows } from "../lib/hubcap-quota";
+import { hubcapQuotaAllows, reserveHubcapRequest } from "../lib/hubcap-quota";
 import { assertNormalActivationLimit, TEST_LICENSE_NORMAL_LIMIT_CODE } from "../lib/license-activation-limits";
 import { requireLauncherLicense } from "../lib/launcher-auth";
 import { getManifestSourceSettings, manifestPrimarySourceOrder, type ManifestPrimarySource } from "../lib/manifest-source-settings";
@@ -229,6 +229,9 @@ export async function fetchSource(source: ManifestSource, appId: string): Promis
 }
 
 export async function fetchHubcapSource(source: ManifestSource, appId: string, db: D1Database, token: string): Promise<ManifestFetchResult> {
+	if (!await reserveHubcapRequest(db, token)) {
+		return { response: null, outcome: { name: source.name, result: "unavailable", kind: "request_failed" } };
+	}
 	if (!await hubcapQuotaAllows(db, token)) {
 		return { response: null, outcome: { name: source.name, result: "unavailable", kind: "request_failed" } };
 	}

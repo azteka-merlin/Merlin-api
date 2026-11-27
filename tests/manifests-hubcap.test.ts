@@ -20,7 +20,10 @@ describe("Hubcap manifests", () => {
     const rows = new Map<string, number>();
     const db = { prepare: (sql: string) => ({ bind: (key: string, retry?: number) => ({
       first: async () => rows.has(key) ? { retry_after: rows.get(key) } : null,
-      run: async () => { if (sql.startsWith("DELETE")) rows.delete(key); else rows.set(key, retry!); },
+      run: async () => {
+        if (sql.includes("hubcap_request_cooldown")) return { meta: { changes: 1 } };
+        if (sql.startsWith("DELETE")) rows.delete(key); else rows.set(key, retry!);
+      },
     }) }) } as unknown as D1Database;
     const source = createSources("400", { HBCP_KEY: "secret" }, "hubcap")[0]!;
     const mock = vi.spyOn(globalThis, "fetch")
@@ -34,7 +37,7 @@ describe("Hubcap manifests", () => {
   });
 
   test("continues to Ryuu in the same request when Hubcap usage is exhausted", async () => {
-    const db = { prepare: () => ({ bind: () => ({ first: async () => null, run: async () => ({}) }) }) } as unknown as D1Database;
+    const db = { prepare: (sql: string) => ({ bind: () => ({ first: async () => null, run: async () => sql.includes("hubcap_request_cooldown") ? { meta: { changes: 1 } } : {} }) }) } as unknown as D1Database;
     const sources = createSources("400", { HBCP_KEY: "secret", RYU_API_URL: "https://ryuu.example/download", RYUU_AUTH_CODE: "ryuu-key" }, "hubcap");
     const zip = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0, 0]);
     const mock = vi.spyOn(globalThis, "fetch")
@@ -46,6 +49,27 @@ describe("Hubcap manifests", () => {
     expect(ryuu.response).not.toBeNull();
     expect(sources[1]!.name).toBe("ryu");
     expect(mock).toHaveBeenCalledTimes(2);
+  });
+
+  test("skips Hubcap during its cooldown and leaves the next source available", async () => {
+    let reservations = 0;
+    const db = { prepare: (sql: string) => ({ bind: () => ({
+      first: async () => null,
+      run: async () => sql.includes("hubcap_request_cooldown")
+        ? { meta: { changes: reservations++ === 0 ? 1 : 0 } }
+        : {},
+    }) }) } as unknown as D1Database;
+    const sources = createSources("400", { HBCP_KEY: "secret", RYU_API_URL: "https://ryuu.example/download", RYUU_AUTH_CODE: "ryuu-key" }, "hubcap");
+    const zip = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0, 0]);
+    const mock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ daily_usage: 1, daily_limit: 1000, can_make_requests: true }))
+      .mockResolvedValueOnce(new Response("missing", { status: 404 }))
+      .mockResolvedValueOnce(new Response(zip));
+
+    expect((await fetchHubcapSource(sources[0]!, "400", db, "secret")).response).toBeNull();
+    expect((await fetchHubcapSource(sources[0]!, "400", db, "secret")).response).toBeNull();
+    expect((await fetchSource(sources[1]!, "400")).response).not.toBeNull();
+    expect(mock).toHaveBeenCalledTimes(3);
   });
 
 });
