@@ -105,6 +105,23 @@ beforeEach(() => {
 });
 
 describe("persistent custom-game upload sessions", () => {
+  it("accepts large multipart objects without an application size cap when direct R2 is configured", async () => {
+    const h = harness(true); const session = await h.session(); const path = `sessions/${session.sessionId}/objects`;
+    const sizeBytes = 800 * 1024 ** 3;
+    const accepted = await h.request(`${path}/initiate`, { clientId: "large-file", filename: "large.bin", sizeBytes });
+    expect(accepted.status).toBe(201);
+    expect(accepted.body.sizeBytes).toBe(sizeBytes);
+    expect(accepted.body.partSize).toBeGreaterThan(64 * 1024 ** 2);
+    expect(Math.ceil(sizeBytes / accepted.body.partSize)).toBeLessThanOrEqual(10_000);
+    const maximumR2Object = 5 * 1024 ** 4 - 5 * 1024 ** 3;
+    const maximum = await h.request(`${path}/initiate`, { clientId: "maximum", filename: "maximum.bin", sizeBytes: maximumR2Object });
+    expect(maximum.status).toBe(201);
+    expect(Math.ceil(maximumR2Object / maximum.body.partSize)).toBeLessThanOrEqual(10_000);
+    const tooLarge = await h.request(`${path}/initiate`, { clientId: "too-large", filename: "too-large.bin", sizeBytes: maximumR2Object + 1 });
+    expect(tooLarge.status).toBe(400);
+    expect(h.bucket.createMultipartUpload).toHaveBeenCalledTimes(2);
+  });
+
   it("persists reservations and completed checkpoints; completion replay never creates or finishes another upload", async () => {
     const h = harness(); const session = await h.session();
     expect(session.transport).toBe("proxy");

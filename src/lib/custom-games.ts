@@ -18,8 +18,8 @@ import { MAX_FOLDER_GAME_FILES, MAX_FOLDER_MANIFEST_BYTES } from './custom-game-
 const PART_SIZE = 64 * 1024 * 1024;
 const MAX_ARCHIVE_SIZE = 100 * 1024 * 1024 * 1024;
 const MAX_ARCHIVE_PARTS = Math.ceil(MAX_ARCHIVE_SIZE / PART_SIZE);
-const MAX_GAME_SIZE = 200 * 1024 * 1024 * 1024;
-const MAX_GAME_FILE_SIZE = 30 * 1024 * 1024 * 1024;
+const MAX_GAME_SIZE = Number.MAX_SAFE_INTEGER;
+const MAX_GAME_FILE_SIZE = 5 * 1024 ** 4 - 5 * 1024 ** 3;
 const MAX_GAME_FILES = MAX_FOLDER_GAME_FILES;
 const MAX_GAME_BUNDLES = 2500;
 const MAX_NEW_BUNDLE_SIZE = 200 * 1024 * 1024;
@@ -59,6 +59,7 @@ export type GameRow = MetadataRow & {
   published: number; created_at: string; updated_at: string;
   pending_archive_key?: string | null; pending_source_etag?: string | null;
   pending_data_json?: string | null; pending_base_archive_key?: string | null; pending_created_at?: string | null;
+  access_license_ids_json?: string | null;
 };
 
 type FolderFile = { id: string; path: string; key: string; sizeBytes: number; etag?: string; sha256?: string };
@@ -351,6 +352,39 @@ function mapGame(row: GameRow) {
   };
 }
 
+function readGameAccessLicenseIds(value: unknown): number[] | null {
+  if (value == null || value === "") return [];
+  try {
+    const parsed = JSON.parse(String(value));
+    if (!Array.isArray(parsed) || parsed.some(id => !Number.isSafeInteger(id) || id <= 0) ||
+        new Set(parsed).size !== parsed.length) return null;
+    return parsed as number[];
+  } catch { return null; }
+}
+
+function mapAdminGame(row: GameRow) {
+  const accessLicenseIds = readGameAccessLicenseIds(row.access_license_ids_json);
+  return { ...mapGame(row),
+    accessMode: accessLicenseIds === null || accessLicenseIds.length ? "selected" : "all",
+    accessLicenseIds: accessLicenseIds || [] };
+}
+
+function gameAvailableToLicense(row: GameRow, licenseId: number): boolean {
+  const allowlist = readGameAccessLicenseIds(row.access_license_ids_json);
+  return allowlist !== null && (allowlist.length === 0 || allowlist.includes(licenseId));
+}
+
+function requireGameLicenseAccess(row: GameRow, licenseId: number): void {
+  if (!gameAvailableToLicense(row, licenseId)) fail("Jogo não encontrado.", 404);
+}
+
+async function requireGameLicenseAccessById(c: AppContext, gameId: string, licenseId: number): Promise<void> {
+  const row = await c.env.merlin_db.prepare("SELECT id,access_license_ids_json FROM custom_games WHERE id=? LIMIT 1")
+    .bind(gameId).first<GameRow>();
+  if (!row) fail("Jogo não encontrado.", 404);
+  requireGameLicenseAccess(row, licenseId);
+}
+
 async function findGame(c: AppContext, id: string) {
   return c.env.merlin_db.prepare("SELECT * FROM custom_games WHERE id = ? LIMIT 1")
     .bind(id).first<GameRow>();
@@ -381,6 +415,7 @@ function packageSnapshot(id: string, data: { archiveKey: string; packageType: "z
 }
 
 const integrityDependencies = {
+  assertLicenseAccess: requireGameLicenseAccessById,
   findGame, loadFolderManifest, validateGameFilePath, validateSha256,
   async resolveIntegrityPackage(c: AppContext, game: GameRow, archiveKey: string) {
     if (!archiveKey || archiveKey === game.archive_key) return game;
@@ -477,6 +512,36 @@ export async function readGameForm(c: AppContext, id: string, prior?: GameRow | 
   const imagePositionX = readNumber(form.get("imagePositionX"), 50, 0, 100);
   const imagePositionY = readNumber(form.get("imagePositionY"), 50, 0, 100);
   const imageZoom = readNumber(form.get("imageZoom"), 1, 1, 4);
+  let accessMode: "all" | "selected";
+  let accessLicenseIds: number[];
+  const submittedAccessMode = form.get("accessMode");
+  const submittedAccessLicenseIds = form.get("accessLicenseIds");
+  if (submittedAccessMode === null && submittedAccessLicenseIds === null) {
+    const existing = prior ? readGameAccessLicenseIds(prior.access_license_ids_json) : [];
+    if (existing === null) fail("Não foi possível ler as licenças vinculadas a este jogo. Revise o acesso antes de salvar.");
+    accessLicenseIds = existing;
+    accessMode = existing.length ? "selected" : "all";
+  } else {
+    accessMode = String(submittedAccessMode || "all") as "all" | "selected";
+    if (accessMode !== "all" && accessMode !== "selected") fail("Modo de acesso do jogo inválido.");
+    try { accessLicenseIds = JSON.parse(String(submittedAccessLicenseIds || "[]")); }
+    catch { fail("A lista de licenças do jogo é inválida."); }
+    if (!Array.isArray(accessLicenseIds) || accessLicenseIds.some(id => !Number.isSafeInteger(id) || id <= 0) ||
+        new Set(accessLicenseIds).size !== accessLicenseIds.length ||
+        (accessMode === "selected" && accessLicenseIds.length === 0) ||
+        (accessMode === "all" && accessLicenseIds.length > 0)) {
+      fail(accessMode === "selected" && Array.isArray(accessLicenseIds) && accessLicenseIds.length === 0
+        ? "Selecione pelo menos uma licença para restringir o acesso."
+        : "A lista de licenças do jogo é inválida.");
+    }
+    for (let offset = 0; offset < accessLicenseIds.length; offset += 80) {
+      const batch = accessLicenseIds.slice(offset, offset + 80);
+      const placeholders = batch.map(() => "?").join(",");
+      const found = await c.env.merlin_db.prepare(`SELECT id FROM licenses WHERE id IN (${placeholders})`)
+        .bind(...batch).all<{ id: number }>();
+      if ((found.results || []).length !== batch.length) fail("Uma ou mais licenças selecionadas não existem.");
+    }
+  }
   const packageType = String(form.get("packageType") || prior?.package_type || "zip") as "zip" | "folder";
   if (packageType !== "zip" && packageType !== "folder") fail("Formato de jogo inválido.");
   const suppliedKey = String(form.get("archiveKey") || "");
@@ -537,7 +602,7 @@ export async function readGameForm(c: AppContext, id: string, prior?: GameRow | 
   return {
     ...metadata,
     name, installName, note, notes: JSON.stringify(notes), executablePath, packageType, archiveKey, archiveSize, imageKey,
-    imagePositionX, imagePositionY, imageZoom,
+    imagePositionX, imagePositionY, imageZoom, accessMode, accessLicenseIds,
     published: published ? 1 : 0,
   };
 }
@@ -548,7 +613,14 @@ function pendingGameData(row: GameRow): GameFormData | null {
   if (!row.pending_archive_key || !row.pending_data_json) return null;
   try {
     const data = JSON.parse(row.pending_data_json) as GameFormData;
-    return data?.archiveKey === row.pending_archive_key && data.packageType === "zip" ? data : null;
+    if (data?.archiveKey !== row.pending_archive_key || data.packageType !== "zip") return null;
+    if (!Array.isArray(data.accessLicenseIds)) {
+      const ids = readGameAccessLicenseIds(row.access_license_ids_json);
+      if (ids === null) return null;
+      data.accessLicenseIds = ids;
+      data.accessMode = ids.length ? "selected" : "all";
+    }
+    return data;
   } catch { return null; }
 }
 
@@ -574,6 +646,7 @@ async function pendingGameStatus(c: AppContext, row: GameRow) {
     adminNotes: notes, executablePath: data.executablePath, imageKey: data.imageKey,
     imageVersion: data.imageKey, imagePositionX: data.imagePositionX, imagePositionY: data.imagePositionY,
     imageZoom: data.imageZoom, origin: data.origin, protectedPaths: data.protectedPaths,
+    accessMode: data.accessMode, accessLicenseIds: data.accessLicenseIds,
     publishRequested: Boolean(data.published),
     indexStatus, error: indexStatus === "failed" ? job?.job.error || "O ZIP enviado não está disponível." : null,
     processedBytes: job?.job.processedBytes || 0, totalBytes: job?.job.totalBytes || data.archiveSize,
@@ -589,10 +662,10 @@ async function applyGameUpdate(c: AppContext, prior: GameRow, data: GameFormData
     ...(!data.archiveKey.startsWith("draft/") ? [gameVersionInsertStatement(c.env, packageSnapshot(prior.id, data))] : []),
     c.env.merlin_db.prepare(`UPDATE custom_games SET name=?,install_name=?,admin_note=?,admin_notes_json=?,image_key=?,
       image_position_x=?,image_position_y=?,image_zoom=?,archive_key=?,archive_size=?,package_type=?,executable_path=?,
-      published=?,origin=?,protected_paths_json=?,storage_revision=?,updated_at=CURRENT_TIMESTAMP${pendingReset} WHERE id=?`).bind(data.name, data.installName, data.note, data.notes,
+      published=?,origin=?,protected_paths_json=?,access_license_ids_json=?,storage_revision=?,updated_at=CURRENT_TIMESTAMP${pendingReset} WHERE id=?`).bind(data.name, data.installName, data.note, data.notes,
       data.imageKey, data.imagePositionX, data.imagePositionY, data.imageZoom, data.archiveKey,
       data.archiveSize, data.packageType, data.executablePath, data.published, data.origin,
-      JSON.stringify(data.protectedPaths),
+      JSON.stringify(data.protectedPaths), JSON.stringify(data.accessLicenseIds),
       prior.storage_revision || 0, ...(clearPending ? [prior.pending_source_etag] : []), prior.id),
     c.env.merlin_db.prepare(`UPDATE custom_game_versions SET executable_path=?,origin=?,protected_paths_json=?,
       status='active',retired_at=NULL,delete_after=NULL WHERE game_id=? AND archive_key=? AND status IN ('active','retired')`).bind(data.executablePath, data.origin,
@@ -653,8 +726,8 @@ export const CUSTOM_GAME_DOWNLOAD_PEOPLE_SQL = `SELECT s.license_id, COALESCE(l.
 
 export function registerCustomGamesRoutes(app: Hono<{ Bindings: AppBindings }>) {
   registerGameUploadSessionRoutes(app);
-  registerGameVersionRoutes(app, { findGame });
-  registerCustomGameIntegrityRoutes(app, integrityDependencies);
+  registerGameVersionRoutes(app, { findGame, assertLicenseAccess: requireGameLicenseAccessById });
+  registerCustomGameIntegrityRoutes(app, { ...integrityDependencies, assertLicenseAccess: requireGameLicenseAccessById });
   app.get("/panel-api/custom-games/download-ranking", async c => {
     await requireAdminSession(c);
     const requested = Number(c.req.query("days") || 30);
@@ -686,7 +759,7 @@ export function registerCustomGamesRoutes(app: Hono<{ Bindings: AppBindings }>) 
   app.get("/panel-api/custom-games", async c => {
     await requireAdminSession(c);
     const rows = await c.env.merlin_db.prepare("SELECT * FROM custom_games WHERE deleted_at IS NULL ORDER BY created_at DESC").all<GameRow>();
-    const games = await mapConcurrent(rows.results, 4, async row => ({ ...mapGame(row),
+    const games = await mapConcurrent(rows.results, 4, async row => ({ ...mapAdminGame(row),
       ...(row.pending_archive_key ? { pendingPackage: await pendingGameStatus(c, row) } : {}) }));
     return c.json({ success: true, games });
   });
@@ -701,7 +774,7 @@ export function registerCustomGamesRoutes(app: Hono<{ Bindings: AppBindings }>) 
       ? /\.zip$/i.test(String(body.filename || "")) && size <= MAX_ARCHIVE_SIZE
       : packageType === "folder" && size <= MAX_GAME_FILE_SIZE;
     if (!valid || !Number.isSafeInteger(size) || size < 1) {
-      fail(packageType === "zip" ? "Selecione um ZIP de até 100 GiB." : "Arquivo do jogo inválido ou acima de 30 GiB.");
+      fail(packageType === "zip" ? "Selecione um ZIP de até 100 GiB." : "Arquivo do jogo inválido ou acima do limite técnico do R2.");
     }
     const key = packageType === "zip" ? `${gameId}/archives/${crypto.randomUUID()}.zip` : `${gameId}/files/${crypto.randomUUID()}`;
     const upload = await c.env.CUSTOM_GAMES.createMultipartUpload(key, {
@@ -863,7 +936,7 @@ export function registerCustomGamesRoutes(app: Hono<{ Bindings: AppBindings }>) 
     for (let index = 1; index < objects.length; index++) {
       if (objects[index - 1]!.key === objects[index]!.key) fail("A pasta contém um arquivo duplicado.");
     }
-    if (totalSizeBytes < 1 || totalSizeBytes > MAX_GAME_SIZE) fail("A pasta precisa ter conteúdo e não pode ultrapassar 200 GiB.");
+    if (totalSizeBytes < 1 || totalSizeBytes > MAX_GAME_SIZE) fail("A pasta precisa ter conteúdo e tamanho válido.");
     await inspectFolderObjects(c.env.CUSTOM_GAMES, gameId, objects);
     const session = body.sessionId ? await beginGameUploadFinalization(c, body.sessionId,
       admin.session.admin_user_id, gameId, manifestId, objects) : null;
@@ -998,10 +1071,11 @@ export function registerCustomGamesRoutes(app: Hono<{ Bindings: AppBindings }>) 
     const snapshot = packageSnapshot(id, data);
     const insert = c.env.merlin_db.prepare(`INSERT INTO custom_games
       (id,name,install_name,admin_note,admin_notes_json,image_key,image_position_x,image_position_y,image_zoom,archive_key,archive_size,package_type,executable_path,published,
-       origin,protected_paths_json)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).bind(id, data.name, data.installName, data.note, data.notes, data.imageKey,
+       origin,protected_paths_json,access_license_ids_json)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).bind(id, data.name, data.installName, data.note, data.notes, data.imageKey,
       data.imagePositionX, data.imagePositionY, data.imageZoom, data.archiveKey, data.archiveSize,
-      data.packageType, data.executablePath, data.published, data.origin, JSON.stringify(data.protectedPaths));
+      data.packageType, data.executablePath, data.published, data.origin, JSON.stringify(data.protectedPaths),
+      JSON.stringify(data.accessLicenseIds));
     await publishBatch(c, [insert, ...(!data.archiveKey.startsWith("draft/")
       ? [gameVersionInsertStatement(c.env, snapshot)] : [])]);
     if (!data.archiveKey.startsWith("draft/")) await queuePublishedIntegrity(c, snapshot);
@@ -1041,11 +1115,12 @@ export function registerCustomGamesRoutes(app: Hono<{ Bindings: AppBindings }>) 
   });
 
   app.get("/api/custom-games", async c => {
-    await requireGoldLauncherLicense(c);
+    const license = await requireGoldLauncherLicense(c);
     const rows = await c.env.merlin_db.prepare("SELECT * FROM custom_games WHERE published=1 AND deleted_at IS NULL ORDER BY name COLLATE NOCASE")
       .all<GameRow>();
+    const visibleRows = rows.results.filter(row => gameAvailableToLicense(row, license.id));
     const modern = c.req.header("x-merlin-custom-games-protocol") === "2";
-    const games = modern ? rows.results.map(mapGame) : await mapConcurrent(rows.results, 6,
+    const games = modern ? visibleRows.map(mapGame) : await mapConcurrent(visibleRows, 6,
       async row => getLegacyGamePackage(c.env, mapGame(row)));
     return c.json({ success: true, games });
   });
@@ -1078,6 +1153,7 @@ export function registerCustomGamesRoutes(app: Hono<{ Bindings: AppBindings }>) 
   app.get("/api/custom-games/:id/manifest", async c => {
     const license = await requireGoldLauncherLicense(c);
     let game = await findGame(c, c.req.param("id"));
+    if (game) requireGameLicenseAccess(game, license.id);
     if (game) game = await resolveGamePackage(c, game, license);
     if (!game || (!game.published && !c.req.query("downloadSessionId")) || (game.package_type || "zip") !== "folder") fail("Manifesto não encontrado.", 404);
     const sharded = await readShardedFolderIndex(c.env, game.archive_key);
@@ -1101,6 +1177,7 @@ export function registerCustomGamesRoutes(app: Hono<{ Bindings: AppBindings }>) 
   app.get("/api/custom-games/:id/files/:fileId", async c => {
     const license = await requireGoldLauncherLicense(c);
     let game = await findGame(c, c.req.param("id"));
+    if (game) requireGameLicenseAccess(game, license.id);
     if (game) game = await resolveGamePackage(c, game, license);
     const fileId = c.req.param("fileId");
     if (!game || (!game.published && !c.req.query("downloadSessionId")) || (game.package_type || "zip") !== "folder" || !/^[0-9a-f-]{36}$/i.test(fileId)) {
@@ -1134,6 +1211,7 @@ export function registerCustomGamesRoutes(app: Hono<{ Bindings: AppBindings }>) 
     const license = await requireGoldLauncherLicense(c);
     const current = await findGame(c, c.req.param("id"));
     if (!current) fail("Jogo não encontrado.", 404);
+    requireGameLicenseAccess(current, license.id);
     const game = await resolveGamePackage(c, current, license, { requireSession: true });
     if (game.packageType !== "zip" || !/^\d{1,6}$/.test(c.req.param("entryIndex"))) fail("Arquivo não encontrado.", 404);
     const manifest = await getIntegrityManifest(c, game, integrityDependencies);
@@ -1162,6 +1240,7 @@ export function registerCustomGamesRoutes(app: Hono<{ Bindings: AppBindings }>) 
   app.get("/api/custom-games/:id/archive", async c => {
     const license = await requireGoldLauncherLicense(c);
     let game = await findGame(c, c.req.param("id"));
+    if (game) requireGameLicenseAccess(game, license.id);
     if (game) game = await resolveGamePackage(c, game, license);
     if (!game || (!game.published && !c.req.query("downloadSessionId")) || (game.package_type || "zip") !== "zip") fail("Jogo não encontrado.", 404);
     const match = /^bytes=(\d+)-(\d+)$/.exec(c.req.header("range") || "");

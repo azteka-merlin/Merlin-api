@@ -9,8 +9,8 @@ import { readShardedFolderIndex, streamShardedIntegrityManifest } from "./custom
 const JOB_PREFIX = "_integrity-jobs/";
 const MAX_MANIFEST_BYTES = MAX_INTEGRITY_MANIFEST_BYTES;
 const MAX_FILES = MAX_FOLDER_GAME_FILES;
-const MAX_FILE_BYTES = 30 * 1024 ** 3;
-const MAX_GAME_BYTES = 200 * 1024 ** 3;
+const MAX_GAME_BYTES = Number.MAX_SAFE_INTEGER;
+const MAX_FILE_BYTES = 5 * 1024 ** 4 - 5 * 1024 ** 3;
 const MAX_ARCHIVE_BYTES = 100 * 1024 ** 3;
 const MAX_RANGE_BYTES = 64 * 1024 ** 2;
 const LEASE_MS = 120_000;
@@ -31,6 +31,7 @@ type FolderManifest = { version: number; totalSizeBytes: number; files: FolderFi
   bundles?: { files: { path: string; sizeBytes: number; sha256: string }[] }[] };
 export type IntegrityDependencies = {
   findGame: (c: AppContext, id: string) => Promise<IntegrityGame | null>;
+  assertLicenseAccess: (c: AppContext, gameId: string, licenseId: number) => Promise<void>;
   loadFolderManifest: (c: AppContext, key: string) => Promise<FolderManifest>;
   validateGameFilePath: (value: unknown) => string;
   validateSha256: (value: unknown) => string;
@@ -534,9 +535,10 @@ export function registerCustomGameIntegrityRoutes(app: Hono<{ Bindings: AppBindi
   });
 
   app.get("/api/custom-games/:id/integrity", async c => {
-    await requireGoldLauncherLicense(c);
+    const license = await requireGoldLauncherLicense(c);
     let game = await deps.findGame(c, c.req.param("id"));
     if (!game || !game.published) fail("Jogo não encontrado.", 404);
+    await deps.assertLicenseAccess(c, game.id, license.id);
     const requested = c.req.query("archiveKey");
     if (requested && requested !== game.archive_key) {
       const resolved = await deps.resolveIntegrityPackage?.(c, game, requested);

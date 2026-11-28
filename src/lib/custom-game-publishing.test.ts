@@ -19,7 +19,7 @@ const sha = (data: string) => createHash("sha256").update(data).digest("hex");
 
 function harness() {
   const db = new DatabaseSync(":memory:");
-  for (const file of ["0082_custom_games.sql", "0083_custom_games_folder_packages.sql", "0085_custom_game_versions.sql", "0086_custom_game_pending_zip.sql"])
+  for (const file of ["0082_custom_games.sql", "0083_custom_games_folder_packages.sql", "0085_custom_game_versions.sql", "0086_custom_game_pending_zip.sql", "0102_custom_game_license_access.sql"])
     db.exec(readFileSync(new NodeURL(`../../migrations/${file}`, import.meta.url), "utf8"));
   db.prepare(`INSERT INTO custom_games (id,name,install_name,image_key,archive_key,archive_size,executable_path,published)
     VALUES (?,?,?,'image',?,8,'game.exe',1)`).run(id, "Test Game", "Test Game", oldKey);
@@ -95,6 +95,32 @@ function harness() {
 beforeEach(() => vi.mocked(requireGoldLauncherLicense).mockResolvedValue({ id: 132, planTier: "ouro" } as Awaited<ReturnType<typeof requireGoldLauncherLicense>>));
 
 describe("publishing complete game packages safely", () => {
+  it("restricts the catalog and every package route to the selected license", async () => {
+    const h = harness();
+    h.db.prepare("UPDATE custom_games SET access_license_ids_json='[999]' WHERE id=?").run(id);
+    const catalog = await (await h.app.request("http://localhost/api/custom-games", { headers: protocol }, h.env)).json() as any;
+    expect(catalog.games).toEqual([]);
+    for (const suffix of ["manifest", "archive", "integrity", "entries/0", "files/00000000-0000-4000-8000-000000000004"]) {
+      expect((await h.app.request(`http://localhost/api/custom-games/${id}/${suffix}`, { headers: protocol }, h.env)).status).toBe(404);
+    }
+    expect((await h.app.request(`http://localhost/api/custom-games/${id}/download-session`, {
+      method: "POST", headers: { ...protocol, "content-type": "application/json" }, body: JSON.stringify({ archiveKey: oldKey }),
+    }, h.env)).status).toBe(404);
+    vi.mocked(requireGoldLauncherLicense).mockResolvedValue({ id: 999, planTier: "ouro" } as Awaited<ReturnType<typeof requireGoldLauncherLicense>>);
+    const allowed = await (await h.app.request("http://localhost/api/custom-games", { headers: protocol }, h.env)).json() as any;
+    expect(allowed.games).toHaveLength(1);
+    expect(allowed.games[0].accessLicenseIds).toBeUndefined();
+    await h.session();
+  });
+
+  it("keeps the restriction when an older Admin edits without access fields", async () => {
+    const h = harness();
+    h.db.prepare("UPDATE custom_games SET access_license_ids_json='[132]' WHERE id=?").run(id);
+    expect((await h.publish(oldKey)).status).toBe(200);
+    expect(h.db.prepare("SELECT access_license_ids_json FROM custom_games WHERE id=?").get(id))
+      .toMatchObject({ access_license_ids_json: "[132]" });
+  });
+
   it("stages a replacement ZIP, keeps the public package live, and publishes only after index and confirmation", async () => {
     const h = harness(); const { leaseId } = await h.session();
     const form = new FormData();

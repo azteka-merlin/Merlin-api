@@ -170,12 +170,14 @@ export async function resolveGamePackage<T extends VersionGameInput>(c: AppConte
 
 export function registerGameVersionRoutes(app: Hono<{ Bindings: AppBindings }>, deps: {
   findGame: (c: AppContext, id: string) => Promise<VersionGameInput | null>;
+  assertLicenseAccess: (c: AppContext, gameId: string, licenseId: number) => Promise<void>;
 }) {
   app.post("/api/custom-games/:id/download-session", async c => {
     const license = await requireGoldLauncherLicense(c);
     if (!supportsGameVersionProtocol(c)) fail(426, "custom_game_protocol_required", "Atualize o Merlin para usar downloads por versão.");
     const game = await deps.findGame(c, c.req.param("id"));
     if (!game || !game.published) fail(404, "game_not_found", "Jogo não encontrado.");
+    await deps.assertLicenseAccess(c, game.id, license.id);
     let body: { archiveKey?: unknown };
     try { body = await c.req.json(); } catch { fail(400, "invalid_download_session", "Informe a versão do pacote para iniciar o download."); }
     if (!body || typeof body.archiveKey !== "string" || !body.archiveKey || body.archiveKey.length > 512) {
@@ -209,6 +211,7 @@ export function registerGameVersionRoutes(app: Hono<{ Bindings: AppBindings }>, 
         WHERE id=? AND game_id=? AND license_id=? LIMIT 1`).bind(leaseId, gameId, license.id).first<DownloadSessionRow>();
       if (!session) fail(404, "game_download_session_not_found", "Sessão de download não encontrada.");
       if (action === "heartbeat") {
+        await deps.assertLicenseAccess(c, gameId, license.id);
         const game = await deps.findGame(c, gameId);
         if (!game) fail(404, "game_not_found", "Jogo não encontrado.");
         const expiresAt = await renewSession(c.env, gameId, leaseId, session.archive_key, license.id);

@@ -40,7 +40,7 @@ function harness() {
   }
   const env = { merlin_db: { prepare } } as unknown as AppBindings;
   const app = new Hono<{ Bindings: AppBindings }>();
-  registerGameVersionRoutes(app, { findGame: async (_c, id) => id === game.id ? game : null });
+  registerGameVersionRoutes(app, { findGame: async (_c, id) => id === game.id ? game : null, assertLicenseAccess: async () => {} });
   app.get("/resolve", async c => c.json(await resolveGamePackage(c, game, { id: 132 })));
   app.get("/inspect", async c => c.json(await resolveGamePackage(c, game, { id: 132 }, { requireSession: false })));
   app.onError((error, c) => c.json({ error: error.message, code: (error as { code?: string }).code }, (error as { status?: number }).status as 400 || 500));

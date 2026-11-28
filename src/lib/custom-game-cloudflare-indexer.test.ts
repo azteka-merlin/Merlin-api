@@ -76,6 +76,7 @@ async function harness({ folder = false } = {}) {
   const env = { ENVIRONMENT: "production", CUSTOM_GAMES: bucket, CUSTOM_GAME_INDEX_QUEUE: { send } } as unknown as AppBindings;
   const context = { env } as AppContext;
   const deps: IntegrityDependencies = { findGame: async () => game, loadFolderManifest: async () => folderManifest,
+    assertLicenseAccess: async () => {},
     validateGameFilePath: validatePath, validateSha256: validateSha };
   const planZip = vi.fn(async () => ({ totalSizeBytes: 7, files: planEntries as any }));
   const hashZip = vi.fn(async (_bucket: unknown, _key: unknown, _etag: unknown, _size: unknown, entry: any) => results.find(file => file.path === entry.path)!);

@@ -4772,7 +4772,7 @@ export default {
       return;
     }
     {
-      const cronContext = { env, executionCtx: _ctx } as AppContext;
+      const cronContext = { env, executionCtx: _ctx } as unknown as AppContext;
       await Promise.all([runCatalogAvailabilitySync(env), refreshConfirmedDenuvo(env), applyDuePixScheduledRenewals(cronContext)]);
     }
   },

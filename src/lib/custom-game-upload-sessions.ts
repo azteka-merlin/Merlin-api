@@ -6,14 +6,17 @@ import { requireAdminSession } from "./admin-security";
 import { MAX_FOLDER_GAME_FILES } from "./custom-game-limits";
 
 const PART_SIZE = 64 * 1024 ** 2;
-const MAX_OBJECT_SIZE = 30 * 1024 ** 3;
+const MAX_PART_SIZE = 5 * 1024 ** 3;
+const MAX_PARTS = 10_000;
+const MEBIBYTE = 1024 ** 2;
+const MAX_FOLDER_SIZE = Number.MAX_SAFE_INTEGER;
+const MAX_OBJECT_SIZE = 5 * 1024 ** 4 - 5 * 1024 ** 3;
 const SESSION_TTL_MS = 7 * 86400_000;
 const EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const CLIENT_ID = /^[A-Za-z0-9_:-]{1,100}$/;
 const SHA256 = /^[a-f0-9]{64}$/;
 const JSON_METADATA = { httpMetadata: { contentType: "application/json", cacheControl: "private, no-store" } };
-const MAX_FOLDER_SIZE = 200 * 1024 ** 3;
 const MAX_BUNDLE_SIZE = 200 * 1024 ** 2;
 const MAX_BUNDLE_MEMBER_SIZE = 200 * 1024 ** 2;
 const MAX_METADATA_INDEX_BYTES = 8 * 1024 ** 2;
@@ -28,7 +31,7 @@ export type GameUploadSession = {
 };
 export type GameUploadCheckpoint = {
   clientId: string; key: string; filename: string; sizeBytes: number; uploadId?: string;
-  sha256?: string; completed: boolean; etag?: string; createdAt: number;
+  sha256?: string; completed: boolean; etag?: string; createdAt: number; partSize?: number;
   state: "initiating" | "uploading" | "completed";
 };
 type Stored<T> = { value: T; etag: string };
@@ -160,6 +163,15 @@ function directConfig(env: AppBindings) {
     /^[a-z0-9][a-z0-9.-]{1,62}$/.test(bucket)
     ? { origin, bucket, accessKeyId: env.CUSTOM_GAMES_R2_ACCESS_KEY_ID, secretAccessKey: env.CUSTOM_GAMES_R2_SECRET_ACCESS_KEY } : null;
 }
+function partSizeForObject(sizeBytes: number, direct: boolean) {
+  const requiredBytes = Math.ceil(sizeBytes / MAX_PARTS);
+  const partSize = Math.max(PART_SIZE, Math.ceil(requiredBytes / MEBIBYTE) * MEBIBYTE);
+  if (partSize > MAX_PART_SIZE) fail("O arquivo ultrapassa o limite de partes multipart do R2.");
+  if (!direct && partSize > PART_SIZE) {
+    fail("Este arquivo exige upload direto ao R2, indisponível nesta sessão.", 503);
+  }
+  return partSize;
+}
 function responseSession(c: AppContext, session: GameUploadSession, objects: GameUploadCheckpoint[]) {
   return { success: true, sessionId: session.id, gameId: session.gameId, fingerprint: session.fingerprint,
     status: session.status, expiresAt: session.expiresAt, manifestId: session.manifestId, manifestKey: session.manifestKey,
@@ -189,8 +201,8 @@ export async function completeGameMultipart(bucket: R2Bucket, key: string, uploa
   return object;
 }
 
-function validateParts(value: unknown, sizeBytes: number) {
-  if (!Array.isArray(value) || value.length !== Math.ceil(sizeBytes / PART_SIZE)) fail("Partes do arquivo inválidas.");
+function validateParts(value: unknown, sizeBytes: number, partSize: number) {
+  if (!Array.isArray(value) || value.length !== Math.ceil(sizeBytes / partSize) || value.length > MAX_PARTS) fail("Partes do arquivo inválidas.");
   return value.map((part, index) => {
     if (!part || part.partNumber !== index + 1 || typeof part.etag !== "string") fail("Partes do arquivo inválidas.");
     // Presigned S3 UploadPart returns an HTTP ETag with surrounding quotes,
@@ -825,22 +837,23 @@ export function registerGameUploadSessionRoutes(app: Hono<{ Bindings: AppBinding
     const clientId = client(body.clientId);
     const sizeBytes = Number(body.sizeBytes);
     const filename = String(body.filename || "").slice(0, 500);
-    if (!filename || !Number.isSafeInteger(sizeBytes) || sizeBytes < 0 || sizeBytes > MAX_OBJECT_SIZE) fail("Arquivo de upload inválido.");
+    if (!filename || !Number.isSafeInteger(sizeBytes) || sizeBytes < 0 || sizeBytes > MAX_OBJECT_SIZE) fail("Arquivo de upload inválido: limite técnico do R2 excedido.");
     const suppliedSha = body.sha256 === undefined ? undefined : sha(body.sha256);
     if (sizeBytes === 0 && suppliedSha !== EMPTY_SHA256) fail("Hash do arquivo vazio inválido.");
     const existing = await read<GameUploadCheckpoint>(c.env.CUSTOM_GAMES, checkpointKey(session.id, clientId));
     if (existing) {
       if (existing.value.sizeBytes !== sizeBytes || existing.value.filename !== filename ||
           (suppliedSha && existing.value.sha256 && suppliedSha !== existing.value.sha256)) fail("O objeto não corresponde ao envio anterior.", 409);
-      if (existing.value.state !== "initiating") return c.json({ success: true, ...existing.value, partSize: PART_SIZE });
+      if (existing.value.state !== "initiating") return c.json({ success: true, ...existing.value, partSize: existing.value.partSize || PART_SIZE });
       if (Date.now() - existing.value.createdAt < 120_000) fail("Este arquivo está sendo preparado. Tente novamente.", 409);
       // A terminated Worker may leave the reservation before the multipart ID
       // is recorded. Recover a stale reservation; R2's incomplete-multipart
       // lifecycle covers a server interruption between create and checkpoint.
       await c.env.CUSTOM_GAMES.delete(checkpointKey(session.id, clientId));
     }
+    const partSize = partSizeForObject(sizeBytes, Boolean(directConfig(c.env)));
     const entry: GameUploadCheckpoint = { clientId, key: `${session.gameId}/files/${crypto.randomUUID()}`,
-      filename, sizeBytes, sha256: suppliedSha, completed: false, state: "initiating", createdAt: Date.now() };
+      filename, sizeBytes, sha256: suppliedSha, completed: false, state: "initiating", createdAt: Date.now(), partSize };
     const locked = await c.env.CUSTOM_GAMES.put(checkpointKey(session.id, clientId), JSON.stringify(entry), {
       ...JSON_METADATA, onlyIf: { etagDoesNotMatch: "*" },
     });
@@ -865,7 +878,7 @@ export function registerGameUploadSessionRoutes(app: Hono<{ Bindings: AppBinding
       await c.env.CUSTOM_GAMES.delete(checkpointKey(session.id, clientId));
       throw error;
     }
-    return c.json({ success: true, ...entry, partSize: PART_SIZE }, 201);
+    return c.json({ success: true, ...entry, partSize }, 201);
   });
   app.post(`${prefix}/:sessionId/objects/sign`, async c => {
     const adminId = await authenticate(c);
@@ -878,7 +891,7 @@ export function registerGameUploadSessionRoutes(app: Hono<{ Bindings: AppBinding
     if (!config) fail("Upload direto indisponível. Continue pelo envio padrão.", 503);
     const partNumbers = body.partNumbers;
     if (!Array.isArray(partNumbers) || partNumbers.length < 1 || partNumbers.length > 16 || new Set(partNumbers).size !== partNumbers.length ||
-        partNumbers.some(number => !Number.isInteger(number) || number < 1 || number > Math.ceil(entry.sizeBytes / PART_SIZE))) fail("Partes inválidas.");
+        partNumbers.some(number => !Number.isInteger(number) || number < 1 || number > Math.ceil(entry.sizeBytes / (entry.partSize || PART_SIZE)))) fail("Partes inválidas.");
     const signer = new AwsClient({ accessKeyId: config.accessKeyId, secretAccessKey: config.secretAccessKey, service: "s3", region: "auto" });
     const parts = await Promise.all(partNumbers.map(async partNumber => {
       const url = new URL(`${config.origin}/${config.bucket}/${entry.key.split("/").map(encodeURIComponent).join("/")}`);
@@ -896,8 +909,9 @@ export function registerGameUploadSessionRoutes(app: Hono<{ Bindings: AppBinding
     const { value: entry } = await checkpoint(c, session, client(c.req.query("clientId")));
     const partNumber = Number(c.req.query("partNumber"));
     const contentLength = Number(c.req.header("content-length"));
-    const count = Math.ceil(entry.sizeBytes / PART_SIZE);
-    const expectedSize = partNumber === count ? entry.sizeBytes - (count - 1) * PART_SIZE : PART_SIZE;
+    const partSize = entry.partSize || PART_SIZE;
+    const count = Math.ceil(entry.sizeBytes / partSize);
+    const expectedSize = partNumber === count ? entry.sizeBytes - (count - 1) * partSize : partSize;
     if (entry.completed || !entry.uploadId || !Number.isInteger(partNumber) || partNumber < 1 || partNumber > count ||
         contentLength !== expectedSize || !c.req.raw.body) fail("Parte de upload inválida.");
     const started = Date.now();
@@ -916,7 +930,7 @@ export function registerGameUploadSessionRoutes(app: Hono<{ Bindings: AppBinding
     if (Number(body.sizeBytes) !== entry.sizeBytes || (entry.sha256 && entry.sha256 !== checksum)) fail("Os dados do arquivo não correspondem ao upload.", 409);
     if (entry.completed) return c.json({ success: true, ...entry });
     if (!entry.uploadId) fail("Arquivo ainda não preparado.", 409);
-    const parts = validateParts(body.parts, entry.sizeBytes);
+    const parts = validateParts(body.parts, entry.sizeBytes, entry.partSize || PART_SIZE);
     const started = Date.now();
     let object;
     try {

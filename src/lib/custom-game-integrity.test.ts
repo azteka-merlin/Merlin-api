@@ -77,6 +77,7 @@ function harness({ packageType = "zip", folderVersion = 1, folderHash = false, h
   const folder = { version: folderVersion, totalSizeBytes: 3, files: [{ path: "main.exe", key: `${GAME}/files/00000000-0000-4000-8000-000000000004`,
     sizeBytes: 3, ...(folderHash ? { sha256: SHA } : {}) }] };
   const deps: IntegrityDependencies = { findGame: async (_c, id) => id === GAME ? game : null,
+    assertLicenseAccess: async () => {},
     loadFolderManifest: async () => folder, validateGameFilePath: validPath, validateSha256: validSha,
     ...(historical ? { isPackageAvailable: async () => true, resolveIntegrityPackage: async (_c: AppContext, _game: IntegrityGame, archiveKey: string) => ({ ...game, archive_key: archiveKey }) } : {}) };
   const env = { CUSTOM_GAMES: bucket, CUSTOM_GAME_INDEXER_SECRET: SECRET,
@@ -108,6 +109,18 @@ function resultManifest(game: IntegrityGame, files?: unknown[]) {
 
 describe("custom game integrity index", () => {
   beforeEach(() => vi.clearAllMocks());
+
+  it("validates folder packages above 800 GiB and applies only the R2 object limit", () => {
+    const h = harness({ packageType: "folder" });
+    const sizeBytes = 801 * 1024 ** 3;
+    h.game.archive_size = sizeBytes;
+    const manifest = { version: 1, gameId: h.game.id, archiveKey: h.game.archive_key, totalSizeBytes: sizeBytes,
+      files: [{ path: "large.bin", sizeBytes: 400 * 1024 ** 3, sha256: SHA },
+        { path: "large-2.bin", sizeBytes: 401 * 1024 ** 3, sha256: SHA }] };
+    expect(validateIntegrityManifest(manifest, h.game, h.deps).totalSizeBytes).toBe(sizeBytes);
+    expect(() => validateIntegrityManifest({ ...manifest, files: [{ ...manifest.files[0], sizeBytes: 5 * 1024 ** 4 }] },
+      h.game, h.deps)).toThrow();
+  });
 
   it("deduplicates queue insertion and atomically grants only one concurrent claim", async () => {
     const h = harness(); await h.init();

@@ -19,7 +19,7 @@ type Stored = { value: string | Uint8Array; etag: string; customMetadata: Record
 function harness() {
   const gameId = crypto.randomUUID();
   const db = new DatabaseSync(":memory:");
-  for (const migration of ["0082_custom_games.sql", "0083_custom_games_folder_packages.sql", "0085_custom_game_versions.sql"]) {
+  for (const migration of ["0082_custom_games.sql", "0083_custom_games_folder_packages.sql", "0085_custom_game_versions.sql", "0102_custom_game_license_access.sql"]) {
     db.exec(readFileSync(new NodeURL(`../../migrations/${migration}`, import.meta.url), "utf8"));
   }
   const stored = new Map<string, Stored>();
