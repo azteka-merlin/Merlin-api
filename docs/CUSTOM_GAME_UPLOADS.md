@@ -94,7 +94,7 @@ user and game ID, and expire seven days after creation.
 - `POST /sessions/:id/objects/part?clientId=...&partNumber=...`: proxy upload of
   one binary part. Its size must match the reserved object and 64 MiB part plan.
 
-Folder upload sessions do not impose an aggregate byte limit beyond JavaScript's safe integer range. Each R2 object uses multipart upload up to the provider's maximum upload size (4.995 TiB), with a part size selected to stay within the 10,000-part limit. The current Launcher still rejects individual files above 30 GiB; keep such packages unpublished until Launcher support is released. The existing 500,000-entry manifest limit remains in place.
+Folder upload sessions do not impose an aggregate byte limit beyond JavaScript's safe integer range. Each R2 object uses multipart upload up to the provider's maximum upload size (4.995 TiB), with a part size selected to stay within the 10,000-part limit. Launcher 2.5.13 supports these larger objects without the former 30 GiB file ceiling. The existing 500,000-entry manifest limit remains in place.
 - `POST /sessions/:id/objects/complete`: `{ clientId, sizeBytes, sha256,
   parts: [{ partNumber, etag }] }`. SHA-256 is required. Completion checks R2
   size and persists the object checkpoint. A lost completion response is safe
