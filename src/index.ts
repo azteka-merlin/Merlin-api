@@ -1,6 +1,7 @@
 import {runCustomGameMaintenance,CUSTOM_GAME_CLEANUP_CRON,BILLING_EMAIL_CRON} from './lib/custom-game-maintenance';
 import {runBillingRecoveryJob} from './lib/billing-recovery-job';
 import {checkBillingNotificationAlerts} from './lib/billing-delivery-alerts';
+import { downloadAdminPremiumArchive } from './lib/admin-premium-download';
 import { getHubcapCircuitStatus } from "./lib/hubcap-quota";
 export { MerlinStatus } from "./lib/service-status";
 import { fromHono } from "chanfana";
@@ -1795,6 +1796,8 @@ app.get("/panel-api/premium/games/:appId/slots", async (c) => {
   const slots = await getAdminPremiumSlots(c, c.req.param("appId"));
   return c.json({ success: true, slots }, 200);
 });
+
+app.get('/panel-api/premium/games/:appId/download', downloadAdminPremiumArchive);
 
 app.get("/panel-api/premium/games/:appId/early-access", async (c) => {
   await requireAdminSession(c);

@@ -717,10 +717,24 @@ export async function getBillingNotificationsDashboard(env: AppBindings, date: s
       .bind(...dedupeKeys).all<DashboardNotificationRow>()).results || []
     : [];
   const byKey = new Map(notificationRows.map((row) => [row.dedupe_key, row]));
+  const eligibility = new Map<number, { expires_at: string; eligible_since: string }>();
+  const licenseIds = [...new Set(entries.map(entry => entry.row.id))];
+  for (let offset = 0; offset < licenseIds.length; offset += 80) {
+    const ids = licenseIds.slice(offset, offset + 80);
+    const result = await env.merlin_db.prepare(`SELECT license_id,expires_at,eligible_since
+      FROM billing_notification_eligibility WHERE license_id IN (${ids.map(() => "?").join(",")})`)
+      .bind(...ids).all<{ license_id: number; expires_at: string; eligible_since: string }>();
+    for (const state of result.results || []) eligibility.set(state.license_id, state);
+  }
   const schedule = [];
   for (const { row, slot, scheduledAt } of entries) {
     const dedupeKey = `${slot.kind === "reminder" ? "expiration_reminder" : "access_expired"}:license:${row.id}:expires:${dateOnly(row.expires_at)}:${slot.code}`;
     const notification = byKey.get(dedupeKey);
+    const state = eligibility.get(row.id);
+    // Existing attempts remain visible, including real errors. Only inferred
+    // missing sends are excluded when eligibility started after that slot.
+    if (!notification && state && state.expires_at === row.expires_at &&
+        Date.parse(state.eligible_since) > Date.parse(scheduledAt)) continue;
     // A later accepted reminder or expired-access notice covers a missed older
     // slot for this exact expiry. Preserve the original attempt in the history.
     const laterAccepted = notification?.status !== "sent" && scheduledAt <= now.toISOString()
@@ -885,6 +899,15 @@ export async function recoverBillingNotification(env: AppBindings, item: Billing
   const original = await env.merlin_db.prepare("SELECT id,status,email,updated_at FROM billing_notifications WHERE dedupe_key=?")
     .bind(item.dedupeKey).first<{id:number;status:string;email:string;updated_at:string}>();
   if (original?.status === "sent") return skip("O provedor já aceitou este aviso.");
+  if (!original) {
+    const eligibility = await env.merlin_db.prepare(
+      "SELECT expires_at,eligible_since FROM billing_notification_eligibility WHERE license_id=?")
+      .bind(item.licenseId).first<{expires_at:string;eligible_since:string}>();
+    if (eligibility && dateOnly(eligibility.expires_at) === dateOnly(item.expiresAt) &&
+        Date.parse(eligibility.eligible_since) > Date.parse(item.scheduledAt)) {
+      return skip("A licença passou a precisar deste aviso após o horário programado.");
+    }
+  }
   const deliveryKey = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${env.ENVIRONMENT || 'production'}:${item.dedupeKey}`)))]
     .map(byte => byte.toString(16).padStart(2,"0")).join("");
   const route = await env.merlin_db.prepare("SELECT provider,provider_started_at,message_id,updated_at FROM email_delivery_routes WHERE delivery_key=?")

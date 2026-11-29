@@ -35,6 +35,7 @@ function setup() {
     );
     CREATE TABLE subscriptions (license_id INTEGER, status TEXT, cancel_at_period_end INTEGER);
     CREATE TABLE customers (id INTEGER PRIMARY KEY, stripe_customer_id TEXT);
+    CREATE TABLE billing_notification_eligibility(license_id INTEGER PRIMARY KEY,expires_at TEXT,eligible_since TEXT);
     CREATE TABLE checkout_sessions (
       id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT, scheduled_renewal_license_id INTEGER,
       payment_status TEXT, renewal_applied_at TEXT
@@ -63,6 +64,21 @@ afterEach(() => {
 });
 
 describe("billing reminder cadence", () => {
+  test("does not infer a missed send before eligibility, but keeps earlier eligibility and actual failures", async () => {
+    const {sqlite,env,add} = setup();
+    add(1);
+    sqlite.prepare("INSERT INTO billing_notification_eligibility VALUES(1,?,?)")
+      .run('2026-10-09T15:00:00.000Z','2026-10-05T12:01:00.000Z');
+    expect((await getBillingNotificationsDashboard(env,'2026-10-05',new Date('2026-10-05T13:00:00Z'))).schedule).toEqual([]);
+    sqlite.prepare("UPDATE billing_notification_eligibility SET eligible_since=?").run('2026-10-05T11:59:00.000Z');
+    expect((await getBillingNotificationsDashboard(env,'2026-10-05',new Date('2026-10-05T13:00:00Z'))).schedule[0].status).toBe('missing');
+    sqlite.prepare("UPDATE billing_notification_eligibility SET eligible_since=?").run('2026-10-05T12:00:00.000Z');
+    expect((await getBillingNotificationsDashboard(env,'2026-10-05',new Date('2026-10-05T13:00:00Z'))).schedule[0].status).toBe('missing');
+    sqlite.prepare("UPDATE billing_notification_eligibility SET eligible_since=?").run('2026-10-05T12:01:00.000Z');
+    sqlite.prepare("INSERT INTO billing_notifications(license_id,provider,notification_type,dedupe_key,email,status) VALUES(1,'manual','manual_expiration_reminder','expiration_reminder:license:1:expires:2026-10-09:d-4','user1@example.com','failed')").run();
+    expect((await getBillingNotificationsDashboard(env,'2026-10-05',new Date('2026-10-05T13:00:00Z'))).schedule[0].status).toBe('failed');
+    sqlite.close();
+  });
   test.each(['missing','failed','pending'])("shows a %s old slot as covered by a later accepted expired notice", async status => {
     const {sqlite,env,add}=setup();add(1);
     if(status!=='missing') sqlite.prepare("INSERT INTO billing_notifications(license_id,provider,notification_type,dedupe_key,email,status,created_at,updated_at) VALUES(1,'manual','manual_expiration_reminder','expiration_reminder:license:1:expires:2026-10-09:d-4','user1@example.com',?,'2026-10-05T12:00:00Z','2026-10-05T12:00:00Z')").run(status);

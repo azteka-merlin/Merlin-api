@@ -22,6 +22,7 @@ function fixture(){
    billing_cancel_at_period_end INTEGER,status TEXT,contact_type TEXT);
   CREATE TABLE subscriptions(license_id INTEGER,status TEXT,cancel_at_period_end INTEGER);
   CREATE TABLE customers(id INTEGER PRIMARY KEY,stripe_customer_id TEXT);
+  CREATE TABLE billing_notification_eligibility(license_id INTEGER PRIMARY KEY,expires_at TEXT,eligible_since TEXT);
   CREATE TABLE checkout_sessions(id INTEGER PRIMARY KEY,provider TEXT,scheduled_renewal_license_id INTEGER,payment_status TEXT,renewal_applied_at TEXT);
   CREATE TABLE admin_users(id INTEGER PRIMARY KEY);`);
  for(const name of ['0026_billing_notifications.sql','0073_billing_notification_attempts.sql','0091_email_delivery_routes.sql','0084_admin_alerts.sql'])
@@ -51,6 +52,13 @@ function fixture(){
 afterEach(()=>{vi.clearAllMocks();for(const db of databases.splice(0))db.close();});
 
 describe('billing incident recovery',()=>{
+ it('does not recover a slot that preceded eligibility',async()=>{
+  const h=fixture();h.add();
+  h.sqlite.prepare('INSERT INTO billing_notification_eligibility VALUES(?,?,?)')
+   .run(1,h.item.expiresAt,'2026-11-21T12:01:00.000Z');
+  expect(await recoverBillingNotification(h.env,h.item,NOW)).toMatchObject({outcome:'skipped',reason:'A licença passou a precisar deste aviso após o horário programado.'});
+  expect(sendBillingEmail).not.toHaveBeenCalled();
+ });
  it('recovers an interrupted unsent slot with current days and the same key, then deduplicates a repeat',async()=>{
   const h=fixture();h.add();h.pending();
   expect((await recoverBillingNotification(h.env,h.item,NOW)).outcome).toBe('sent');
