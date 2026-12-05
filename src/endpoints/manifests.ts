@@ -1,4 +1,5 @@
 import { OpenAPIRoute } from "chanfana";
+import { normalizeManifestLuaName } from '../lib/manifest-lua-name';
 import { HTTPException } from "hono/http-exception";
 import { queueGameImageInBackground } from "../lib/game-images";
 import { hubcapQuotaAllows, reserveHubcapRequest } from "../lib/hubcap-quota";
@@ -66,13 +67,14 @@ function isRetryableStatus(status: number): boolean {
 	return status === 429 || status >= 500;
 }
 
-function buildZipResponse(body: BodyInit, appId: string, sourceName: string): Response {
+async function buildZipResponse(body: BodyInit, appId: string, sourceName: string): Promise<Response> {
 	const headers = new Headers();
 	headers.set("cache-control", "no-store");
 	headers.set("content-type", "application/zip");
 	headers.set("content-disposition", `attachment; filename="${appId}.zip"`);
 	headers.set("x-merlin-manifest-source", sourceName);
-	return new Response(body, { status: 200, headers });
+	const bytes = body instanceof Uint8Array ? body : new Uint8Array(await new Response(body).arrayBuffer());
+	return new Response(normalizeManifestLuaName(bytes, appId), { status: 200, headers });
 }
 
 async function validatedZipResponse(response: Response): Promise<Response | null> {
@@ -416,6 +418,7 @@ export class ManifestsRoute extends OpenAPIRoute {
 		const env = c.env as Env & ManifestEnv;
 		const override = await getRequiredManifestOverride(env, appId);
 		if (override) {
+			const prepared = await buildZipResponse(override.bytes, appId, "r2-override");
 			await writeUserActivityLog(c, {
 				licenseId: license.id,
 				licenseKey: license.licenseKey,
@@ -430,7 +433,7 @@ export class ManifestsRoute extends OpenAPIRoute {
 			});
 			logSelectedManifestSource(appId, "r2-override");
 			queueGameImageInBackground(c, appId, "activation");
-			return buildZipResponse(override.bytes, appId, "r2-override");
+			return prepared;
 		}
 
 		const sourceSettings = await getManifestSourceSettings(c);
@@ -443,6 +446,14 @@ export class ManifestsRoute extends OpenAPIRoute {
 			sourceOutcomes.push(outcome);
 			if (source.name === "ryu" && outcome.kind === "timeout") observeRyuuManifestTimeout(c);
 			if (!response || !response.body) continue;
+			let prepared: Response;
+			try {
+				prepared = await buildZipResponse(response.body, appId, source.name);
+			} catch {
+				sourceOutcomes[sourceOutcomes.length - 1] = { name: source.name, result: "unavailable", kind: "invalid_zip" };
+				console.warn('[manifests] could not normalize manifest ZIP', { appId, source: source.name });
+				continue;
+			}
 
 			await writeUserActivityLog(c, {
 				licenseId: license.id,
@@ -459,7 +470,7 @@ export class ManifestsRoute extends OpenAPIRoute {
 			logSelectedManifestSource(appId, source.name);
 			queueGameImageInBackground(c, appId, "activation");
 
-			return buildZipResponse(observeManifestStream(c, response.body, appId, source.name === "ryu"), appId, source.name);
+			return new Response(observeManifestStream(c, prepared.body!, appId, source.name === "ryu"), prepared);
 		}
 
 		const allSourcesReportedMissing = sourceOutcomes.length > 0
