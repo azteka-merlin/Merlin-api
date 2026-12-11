@@ -1,3 +1,4 @@
+import { publicPasswordResetRoutes } from "./endpoints/public-password-reset";
 import {runCustomGameMaintenance,CUSTOM_GAME_CLEANUP_CRON,BILLING_EMAIL_CRON} from './lib/custom-game-maintenance';
 import {runBillingRecoveryJob} from './lib/billing-recovery-job';
 import {checkBillingNotificationAlerts} from './lib/billing-delivery-alerts';
@@ -173,7 +174,7 @@ import {
   updatePremiumGame,
 } from "./lib/premium-games";
 import { listAdminPremiumWishes, listPremiumWishes, removePremiumWish, savePremiumWish } from "./lib/premium-wishlist";
-import { createPremiumRetryGrant } from './lib/premium-retry-grants';
+import { cancelPremiumRetryGrant, createPremiumRetryGrant } from './lib/premium-retry-grants';
 import { startPremiumOperation, finishPremiumOperation, readPremiumOperation } from './lib/premium-operations';
 import { claimPremiumGenerationForLicense } from './lib/premium-games';
 import { savePremiumSlotWatch, cancelPremiumSlotWatch, listAdminPremiumNotifications, runPremiumNotificationCron } from './lib/premium-notifications';
@@ -1744,6 +1745,21 @@ app.post('/panel-api/premium/activations/:id/retry',async c=>{
     metadata:{confirmedFailure:body.confirmedFailure===true,retry},ipHash:session.session.ip_hash,userAgentHash:session.session.user_agent_hash,
   });
   return c.json({success:true,retry});
+});
+
+app.post('/panel-api/premium/activations/:id/retry/:grantId/cancel', async c => {
+  const session = await requireAdminSession(c, { mutate: true });
+  const activationId = Number(c.req.param('id'));
+  const grantId = Number(c.req.param('grantId'));
+  const result = await cancelPremiumRetryGrant(c, activationId, grantId);
+  if (result.changed) {
+    await writeAdminAuditLog(c, {
+      adminUserId: session.session.admin_user_id, action: 'premium_activation_retry_canceled',
+      entityType: 'premium_activation', entityId: String(activationId), metadata: { grantId },
+      ipHash: session.session.ip_hash, userAgentHash: session.session.user_agent_hash,
+    });
+  }
+  return c.json({ success: true });
 });
 
 app.get("/panel-api/premium/games", async (c) => {
@@ -3478,6 +3494,8 @@ app.post("/panel-api/licenses/:id/plan-change", async (c) => {
   const updated = await getLicense(c, licenseId);
   return c.json({ success: true, planChange, license: mapLicense(updated) }, 201);
 });
+
+app.route("/api/public/access/password-reset", publicPasswordResetRoutes);
 
 app.post("/api/public/access/identify", async (c) => {
   const body = parseBody(publicAccessMeSchema, await c.req.json());

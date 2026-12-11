@@ -3,6 +3,24 @@ import type { AppContext } from '../types';
 
 const RETRY_WINDOW_MS = 15 * 60 * 1000;
 
+/** Cancel only the selected, unclaimed grant. A stale Admin screen cannot cancel a newer grant. */
+export async function cancelPremiumRetryGrant(c: AppContext, activationId: number, grantId: number, now = new Date()) {
+  if (![activationId, grantId].every(id => Number.isSafeInteger(id) && id > 0)) {
+    throw new HTTPException(400, { message: 'Ativação ou nova tentativa inválida.' });
+  }
+  const at = now.toISOString();
+  const result = await c.env.merlin_db.prepare(`UPDATE premium_retry_grants SET status='canceled',updated_at=?
+    WHERE id=? AND activation_id=? AND status='available' AND expires_at>?`)
+    .bind(at, grantId, activationId, at).run();
+  if (Number(result.meta.changes || 0) > 0) return { changed: true };
+  // Repeating a confirmed cancellation is safe, including after a new grant was created.
+  const grant = await c.env.merlin_db.prepare('SELECT status FROM premium_retry_grants WHERE id=? AND activation_id=?')
+    .bind(grantId, activationId).first<{ status: string }>();
+  if (!grant) throw new HTTPException(404, { message: 'Nova tentativa não encontrada.' });
+  if (grant.status === 'canceled') return { changed: false };
+  throw new HTTPException(409, { message: 'Esta liberação não está mais disponível para remoção. Atualize a lista.' });
+}
+
 /** Register a support-authorized retry without changing the original slot or cooldown. */
 export async function createPremiumRetryGrant(c: AppContext, activationId: number, adminId: number, now = new Date(), confirmedFailure = false) {
   if (!Number.isInteger(activationId) || activationId < 1 || !Number.isInteger(adminId) || adminId < 1) {

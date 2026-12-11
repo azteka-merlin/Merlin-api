@@ -3,10 +3,12 @@ import { DatabaseSync } from 'node:sqlite';
 import { readFileSync, readdirSync } from 'node:fs';
 import { URL as NodeURL } from 'node:url';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
+import { Hono } from 'hono';
 import worker from '../index';
 import type { AppBindings, AppContext } from '../types';
 import { signAccessToken } from './auth';
-import { createPremiumRetryGrant } from './premium-retry-grants';
+import { createAdminSession, type AdminUserRecord } from './admin-security';
+import { cancelPremiumRetryGrant, claimPremiumRetryGrant, createPremiumRetryGrant, getPremiumRetry } from './premium-retry-grants';
 
 const NOW = '2026-11-02T15:00:00.000Z';
 const TEST_SECRET = 'premium-local-regression-only';
@@ -82,7 +84,7 @@ async function fixture() {
         status === 'active' ? '2026-11-03T13:00:00.000Z' : '2026-11-02T01:00:00.000Z', at, at).run();
     return Number(result.meta.last_row_id);
   }
-  return { database, c, activate, addActivation, generate };
+  return { database, c, activate, addActivation, generate, env };
 }
 
 beforeEach(() => {
@@ -96,6 +98,80 @@ afterEach(async () => {
 });
 
 describe('Premium HTTP regression with native local D1 and migrated triggers', () => {
+  it('requires an Admin session and CSRF, cancels through HTTP and records one audit event', async () => {
+    const h = await fixture();
+    h.env.SESSION_HASH_SECRET = 'local-admin-retry-only';
+    const original = await h.addActivation('active', '2026-11-02T13:00:00.000Z');
+    const grant = await createPremiumRetryGrant(h.c, original, 7);
+    const user: AdminUserRecord = { id: 7, username: 'support-local', password_hash: 'unused-fixture', role: 'admin',
+      status: 'active', failed_login_count: 0, locked_until: null, last_login_at: null, created_at: NOW, updated_at: NOW };
+    await h.database.prepare(`INSERT INTO admin_users (id,username,password_hash,created_at,updated_at)
+      VALUES (?,?,?,?,?)`).bind(user.id, user.username, user.password_hash, NOW, NOW).run();
+    const setup = new Hono<{ Bindings: AppBindings }>();
+    setup.get('/session', async c => c.json(await createAdminSession(c, user)));
+    const session = await (await setup.request('https://admin.example.test/session', {}, h.env)).json() as { token: string; csrfToken: string };
+    const request = (headers: Record<string, string> = {}, activationId = original) => worker.fetch(new Request(
+      `https://admin.example.test/panel-api/premium/activations/${activationId}/retry/${grant.id}/cancel`,
+      { method: 'POST', headers }), h.env, {} as ExecutionContext);
+    expect((await request()).status).toBe(401);
+    const headers = { Cookie: `merlin_admin_session=${session.token}` };
+    expect((await request(headers)).status).toBe(403);
+    const authorized = { ...headers, 'x-csrf-token': session.csrfToken };
+    expect((await request({ ...authorized, Origin: 'https://other.example.test' })).status).toBe(403);
+    expect((await request(authorized, original + 1)).status).toBe(404);
+    expect((await request(authorized)).status).toBe(200);
+    expect((await request(authorized)).status).toBe(200);
+    expect(await h.database.prepare(`SELECT admin_user_id,entity_id,metadata_json FROM admin_audit_logs
+      WHERE action='premium_activation_retry_canceled'`).all()).toMatchObject({ results: [
+        { admin_user_id: 7, entity_id: String(original), metadata_json: JSON.stringify({ grantId: grant.id }) },
+      ] });
+  }, 30000);
+
+  it('cancels an unused grant without changing the original activation or quota and safely repeats', async () => {
+    const h = await fixture();
+    const original = await h.addActivation('active', '2026-11-02T13:00:00.000Z');
+    const before = await h.database.prepare('SELECT * FROM premium_activations WHERE id=?').bind(original).first();
+    const grant = await createPremiumRetryGrant(h.c, original, 7);
+    await expect(cancelPremiumRetryGrant(h.c, original + 1, grant.id)).rejects.toMatchObject({ status: 404 });
+    expect((await getPremiumRetry(h.c, 1, '123'))?.id).toBe(grant.id);
+    expect(await cancelPremiumRetryGrant(h.c, original, grant.id)).toEqual({ changed: true });
+    expect(await getPremiumRetry(h.c, 1, '123')).toBeNull();
+    expect(await claimPremiumRetryGrant(h.c, grant.id, 1, '123')).toBe(false);
+    const rejected = await h.activate(1, { retryGrantId: grant.id, operationId: 'canceled-retry' });
+    expect(rejected.status).toBe(409);
+    expect(h.generate).not.toHaveBeenCalled();
+    const next = await createPremiumRetryGrant(h.c, original, 7);
+    expect(await cancelPremiumRetryGrant(h.c, original, grant.id)).toEqual({ changed: false });
+    expect((await getPremiumRetry(h.c, 1, '123'))?.id).toBe(next.id);
+    expect(await h.database.prepare('SELECT * FROM premium_activations WHERE id=?').bind(original).first()).toEqual(before);
+    expect(await h.database.prepare('SELECT COUNT(*) AS n FROM premium_activation_cycle_usage').first('n')).toBe(0);
+  }, 30000);
+
+  it.each(['processing', 'review', 'used', 'expired'])('cannot cancel a %s grant or reopen it', async status => {
+    const h = await fixture();
+    const original = await h.addActivation('active', '2026-11-02T13:00:00.000Z');
+    const grant = await createPremiumRetryGrant(h.c, original, 7);
+    await h.database.prepare('UPDATE premium_retry_grants SET status=? WHERE id=?').bind(status, grant.id).run();
+    await expect(cancelPremiumRetryGrant(h.c, original, grant.id)).rejects.toMatchObject({ status: 409 });
+    expect(await h.database.prepare('SELECT status FROM premium_retry_grants WHERE id=?').bind(grant.id).first('status')).toBe(status);
+  }, 30000);
+
+  it('blocks cancellation at expiry and resolves a concurrent claim versus cancellation atomically', async () => {
+    const h = await fixture();
+    const original = await h.addActivation('active', '2026-11-02T13:00:00.000Z');
+    const grant = await createPremiumRetryGrant(h.c, original, 7);
+    await expect(cancelPremiumRetryGrant(h.c, original, grant.id, new Date(grant.expiresAt))).rejects.toMatchObject({ status: 409 });
+    const [cancel, claim] = await Promise.allSettled([
+      cancelPremiumRetryGrant(h.c, original, grant.id),
+      claimPremiumRetryGrant(h.c, grant.id, 1, '123'),
+    ]);
+    const canceled = cancel.status === 'fulfilled' && cancel.value.changed;
+    const claimed = claim.status === 'fulfilled' && claim.value;
+    expect(Number(canceled) + Number(claimed)).toBe(1);
+    expect(await h.database.prepare('SELECT status FROM premium_retry_grants WHERE id=?').bind(grant.id).first('status'))
+      .toBe(canceled ? 'canceled' : 'processing');
+  }, 30000);
+
   it.each([undefined, 'client-operation-123'])('completes a normal Premium activation (operationId=%s)', async operationId => {
     const h = await fixture();
     const response = await h.activate(1, operationId ? { operationId } : {});
