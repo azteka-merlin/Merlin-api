@@ -49,7 +49,10 @@ export async function requestPublicPasswordReset(c: AppContext, input: { email: 
     WHERE contact_type='email' AND lower(contact)=?
     ORDER BY id DESC LIMIT 1`).bind(email).first<{ id: number; recovery_pin_hash: string | null; status: string }>();
   // Keep account status and internal details out of the public response.
-  if (!license?.recovery_pin_hash || license.status === "revoked") return { success: false };
+  if (!license || license.status === "revoked") return { success: false };
+  // Empty represents a legacy account without a password in the existing reset
+  // table. The confirmation must still match that exact state atomically.
+  const priorPasswordHash = license.recovery_pin_hash || "";
   const now = new Date();
   const at = now.toISOString();
   const id = crypto.randomUUID();
@@ -57,11 +60,11 @@ export async function requestPublicPasswordReset(c: AppContext, input: { email: 
   const result = await c.env.merlin_db.prepare(`INSERT INTO public_password_resets
     (id,license_id,email,prior_password_hash,token_hash,created_at,expires_at)
     SELECT ?,id,?,?,?, ?,? FROM licenses
-    WHERE id=? AND recovery_pin_hash=? AND lower(contact)=? AND contact_type='email' AND status<>'revoked'
+    WHERE id=? AND COALESCE(recovery_pin_hash,'')=? AND lower(contact)=? AND contact_type='email' AND status<>'revoked'
       AND NOT EXISTS(SELECT 1 FROM public_password_resets WHERE license_id=? AND created_at>?)
       AND (SELECT count(*) FROM public_password_resets WHERE license_id=? AND created_at>?)<3`)
-    .bind(id, email, license.recovery_pin_hash, await tokenHash(token), at, new Date(now.getTime() + TTL_MS).toISOString(),
-      license.id, license.recovery_pin_hash, email, license.id, new Date(now.getTime() - 60_000).toISOString(),
+    .bind(id, email, priorPasswordHash, await tokenHash(token), at, new Date(now.getTime() + TTL_MS).toISOString(),
+      license.id, priorPasswordHash, email, license.id, new Date(now.getTime() - 60_000).toISOString(),
       license.id, new Date(now.getTime() - 60 * 60_000).toISOString()).run();
   if (Number(result.meta?.changes || 0) !== 1) return { success: true };
   const url = new URL("/meu-acesso", getPublicAppOrigin(c));
@@ -94,7 +97,7 @@ export async function confirmPublicPasswordReset(c: AppContext, input: { token: 
   const row = await c.env.merlin_db.prepare(`SELECT r.id,r.license_id,r.email,r.prior_password_hash,l.license_key
     FROM public_password_resets r JOIN licenses l ON l.id=r.license_id
     WHERE r.token_hash=? AND r.consumed_at IS NULL AND r.expires_at>?
-      AND l.recovery_pin_hash=r.prior_password_hash AND lower(l.contact)=r.email
+      AND COALESCE(l.recovery_pin_hash,'')=r.prior_password_hash AND lower(l.contact)=r.email
       AND l.contact_type='email' AND l.status<>'revoked'`).bind(hash, now).first<ResetRow>();
   if (!row) throw new HTTPException(400, { message: INVALID_LINK });
   const passwordHash = await hashRecoveryPin(c, { licenseKey: row.license_key, recoveryPin: input.password });
@@ -104,7 +107,7 @@ export async function confirmPublicPasswordReset(c: AppContext, input: { token: 
   const result = await c.env.merlin_db.batch([
     c.env.merlin_db.prepare(`UPDATE public_password_resets SET consumed_at=?,consume_id=?
       WHERE id=? AND consumed_at IS NULL AND expires_at>?
-        AND EXISTS(SELECT 1 FROM licenses WHERE id=? AND recovery_pin_hash=? AND lower(contact)=?
+        AND EXISTS(SELECT 1 FROM licenses WHERE id=? AND COALESCE(recovery_pin_hash,'')=? AND lower(contact)=?
           AND contact_type='email' AND status<>'revoked')`)
       .bind(now, consumeId, row.id, now, row.license_id, row.prior_password_hash, row.email),
     c.env.merlin_db.prepare(`UPDATE licenses SET recovery_pin_hash=?,updated_at=? WHERE id=? AND ${ownedClaim}`)

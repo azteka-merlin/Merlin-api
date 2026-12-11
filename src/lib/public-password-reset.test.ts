@@ -66,6 +66,48 @@ beforeEach(async () => {
 });
 
 describe("public password reset routes with native local D1", () => {
+  it.each([null, ""])('creates the first password through the same one-time email link (previous=%s)', async previous => {
+    await db.prepare('UPDATE licenses SET recovery_pin_hash=? WHERE id=1').bind(previous).run();
+    const response = await call('request', { email });
+    expect(await response.json()).toEqual({ success: true });
+    expect(emails).toHaveLength(1);
+    expect((await row())?.prior_password_hash).toBe('');
+    const value = token();
+    expect((await confirm(value)).status).toBe(200);
+    const license = await db.prepare('SELECT * FROM licenses WHERE id=1').first() as LicenseRecord;
+    expect(await compareRecoveryPin({ env } as AppContext, license, 'new123')).toBe(true);
+    expect((await confirm(value, 'other123')).status).toBe(400);
+  });
+
+  it.each([
+    "recovery_pin_hash='registered-elsewhere'",
+    "contact='changed@example.test'",
+    "contact_type='phone'",
+    "status='revoked'",
+  ])('invalidates a first-password link when account ownership or password changes (%s)', async change => {
+    await db.prepare('UPDATE licenses SET recovery_pin_hash=NULL WHERE id=1').run();
+    await call('request', { email });
+    const value = token();
+    await db.prepare(`UPDATE licenses SET ${change} WHERE id=1`).run();
+    expect((await confirm(value)).status).toBe(400);
+    expect((await row())?.consumed_at).toBeNull();
+  });
+
+  it('rechecks the absent password atomically if another password is created during confirmation', async () => {
+    await db.prepare('UPDATE licenses SET recovery_pin_hash=NULL WHERE id=1').run();
+    await call('request', { email });
+    const raced = { ...env, merlin_db: {
+      prepare: db.prepare.bind(db),
+      batch: async (statements: D1PreparedStatement[]) => {
+        await db.prepare('UPDATE licenses SET recovery_pin_hash=? WHERE id=1').bind(oldHash).run();
+        return db.batch(statements);
+      },
+    } } as unknown as AppBindings;
+    expect((await call('confirm', { token: token(), password: 'new123', confirmPassword: 'new123' }, raced)).status).toBe(400);
+    expect(await db.prepare('SELECT recovery_pin_hash FROM licenses WHERE id=1').first('recovery_pin_hash')).toBe(oldHash);
+    expect((await row())?.consumed_at).toBeNull();
+  });
+
   it("sends a 30-minute link using the configured public origin and stores only its digest", async () => {
     const response = await call("request", { email: " PERSON@example.com ", locale: "ptbr" });
     expect(response.status).toBe(200); expect(await response.json()).toEqual({ success: true });
