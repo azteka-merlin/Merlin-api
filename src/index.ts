@@ -144,7 +144,7 @@ import {
 } from "./lib/special-correction";
 import { type AppBindings, type AppContext, CreateLicenseRequest, OverrideUpsertRequest, RenewLicenseRequest, RevokeLicenseRequest, UpdateBronzePremiumActivationCycleRequest } from "./types";
 import { listAdminAuditLogs } from "./lib/admin-audit-service";
-import { getAdminAlert, listAdminAlerts, recordSteamConnectionFailure, updateAdminAlertStatus } from "./lib/admin-alerts";
+import { getAdminAlert, listAdminAlerts, recordPremiumWorkerFailure, updateAdminAlertStatus } from "./lib/admin-alerts";
 import { adminPushConfig, removeAdminPushSubscription, saveAdminPushSubscription, validateAdminPushSubscription } from "./lib/admin-push";
 import { isValidRecoverySecret } from "./lib/recovery-pin";
 import {
@@ -841,12 +841,12 @@ async function writePremiumActivityLog(
   }
 }
 
-function maybeRecordSteamAlert(
+function maybeRecordPremiumWorkerAlert(
   c: AppContext,
   input: { licenseId: number; appId: string; gameName: string | null; worker: Awaited<ReturnType<typeof callMerlinWorker>>; source: string },
 ) {
   try {
-    c.executionCtx.waitUntil(recordSteamConnectionFailure(c, input).catch((error) => {
+    c.executionCtx.waitUntil(recordPremiumWorkerFailure(c, input).catch((error) => {
       console.error("[admin-alerts] could not record Steam failure", getErrorMessage(error));
     }));
   } catch (error) {
@@ -3870,7 +3870,7 @@ app.post("/api/premium/activate", async (c) => {
           worker: getPremiumWorkerLogPayload(worker),
         },
       });
-      maybeRecordSteamAlert(c, {
+      maybeRecordPremiumWorkerAlert(c, {
         licenseId: license.id,
         appId: body.appId,
         gameName: reservation.game.name,
@@ -3924,6 +3924,9 @@ app.post("/api/premium/activate", async (c) => {
     if (!worker || !worker.ok) {
       const failureStage = worker ? "activation_unhandled" : "worker_call";
       const failureReason = worker ? "premium_activation_unhandled" : "premium_worker_unreachable";
+      if (!worker) maybeRecordPremiumWorkerAlert(c, { licenseId: license.id, appId: body.appId,
+        gameName: reservation.game.name, source: 'premium_activation',
+        worker: { status: 502, ok: false, payload: null, error: null } });
       await failPremiumActivationReservation(
         c,
         reservation.reservationId,
@@ -3991,6 +3994,9 @@ app.post("/api/premium/activate-third-party", async (c) => {
         httpStatus: getErrorStatus(error),
       },
     });
+    maybeRecordPremiumWorkerAlert(c, { licenseId: license.id, appId: body.appId,
+      gameName: game.name, source: 'premium_third_party_activation',
+      worker: { status: 502, ok: false, payload: null, error: null } });
     throw error;
   }
   if (!worker.ok) {
@@ -4015,7 +4021,7 @@ app.post("/api/premium/activate-third-party", async (c) => {
         worker: getPremiumWorkerLogPayload(worker),
       },
     });
-    maybeRecordSteamAlert(c, {
+    maybeRecordPremiumWorkerAlert(c, {
       licenseId: license.id,
       appId: body.appId,
       gameName: game.name,

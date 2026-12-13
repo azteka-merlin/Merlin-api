@@ -74,23 +74,41 @@ export async function recordSteamConnectionFailure(
   c: AppContext,
   input: { licenseId: number; appId: string; gameName: string | null; worker: WorkerResult; source: string },
 ): Promise<boolean> {
-  const failureCode = steamConnectionFailureCode(input.worker);
+  if (!steamConnectionFailureCode(input.worker)) return false;
+  return recordPremiumWorkerFailure(c, input);
+}
+
+export function premiumWorkerFailureCode(worker: WorkerResult | null): string | null {
+  if (!worker || worker.ok) return null;
+  return steamConnectionFailureCode(worker) ||
+    (Number.isInteger(worker.status) && worker.status >= 400 && worker.status <= 599 ? `worker_http_${worker.status}` : null);
+}
+
+export async function recordPremiumWorkerFailure(
+  c: AppContext,
+  input: { licenseId: number; appId: string; gameName: string | null; worker: WorkerResult; source: string },
+): Promise<boolean> {
+  const failureCode = premiumWorkerFailureCode(input.worker);
   if (!failureCode) return false;
+  const steam = !failureCode.startsWith('worker_http_');
+  const type = steam ? 'steam_connection' : 'premium_worker_http';
+  const title = steam ? 'Steam desconectada no worker' : 'Falha no serviço de ativações Premium';
 
   const now = new Date().toISOString();
   const id = crypto.randomUUID();
-  const summary = "O worker não conseguiu se conectar à Steam durante uma ativação Premium.";
+  const summary = steam ? "O worker não conseguiu se conectar à Steam durante uma ativação Premium."
+    : `O serviço de ativações Premium retornou HTTP ${input.worker.status}. Confira as ocorrências para identificar os jogos afetados.`;
   const alert = await c.env.merlin_db.prepare(`
     INSERT INTO admin_alerts (
       id, type, severity, status, title, summary, active_key, occurrence_count,
       first_occurred_at, last_occurred_at, created_at, updated_at
-    ) VALUES (?, 'steam_connection', 'critical', 'open', 'Steam desconectada no worker', ?, ?, 1, ?, ?, ?, ?)
+    ) VALUES (?, ?, 'critical', 'open', ?, ?, ?, 1, ?, ?, ?, ?)
     ON CONFLICT(active_key) DO UPDATE SET
       occurrence_count = admin_alerts.occurrence_count + 1,
       last_occurred_at = excluded.last_occurred_at,
       updated_at = excluded.updated_at
     RETURNING id, occurrence_count
-  `).bind(id, summary, STEAM_CONNECTION_KEY, now, now, now, now)
+  `).bind(id, type, title, summary, steam ? STEAM_CONNECTION_KEY : `premium_worker_http:${input.worker.status}`, now, now, now, now)
     .first<{ id: string; occurrence_count: number }>();
   if (!alert) throw new Error("Could not create admin alert");
 
@@ -102,7 +120,7 @@ export async function recordSteamConnectionFailure(
     `).bind(
       crypto.randomUUID(), alert.id, input.source, input.licenseId, input.appId,
       input.gameName?.slice(0, 200) || null,
-      "O gerador não conseguiu usar a sessão da Steam.",
+      steam ? "O gerador não conseguiu usar a sessão da Steam." : `Falha HTTP ${input.worker.status} na comunicação com o gerador.`,
       JSON.stringify(safeWorkerContext(input.worker, failureCode)), now,
     ).run();
   } catch (error) {
@@ -113,8 +131,9 @@ export async function recordSteamConnectionFailure(
     try {
       c.executionCtx.waitUntil(sendAdminAlertPush(c.env, {
         id: alert.id,
-        title: "Steam desconectada",
-        body: "O worker não conseguiu conectar à Steam. Abra Alertas para ver os detalhes.",
+        title: steam ? "Steam desconectada" : "Falha nas ativações Premium",
+        body: steam ? "O worker não conseguiu conectar à Steam. Abra Alertas para ver os detalhes."
+          : "O serviço de ativações retornou um erro. Abra Alertas para ver os detalhes.",
       }).catch((error) => {
         console.error("[admin-alerts] push delivery failed", error instanceof Error ? error.message : "Unknown error");
       }));

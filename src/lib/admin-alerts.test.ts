@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { URL as NodeURL } from "node:url";
-import { getAdminAlert, listAdminAlerts, recordSteamConnectionFailure, safeWorkerContext, steamConnectionFailureCode, updateAdminAlertStatus } from "./admin-alerts";
+import { getAdminAlert, listAdminAlerts, recordSteamConnectionFailure, recordPremiumWorkerFailure, premiumWorkerFailureCode, safeWorkerContext, steamConnectionFailureCode, updateAdminAlertStatus } from "./admin-alerts";
 
 function testContext() {
   const db = new DatabaseSync(":memory:");
@@ -30,6 +30,30 @@ function testContext() {
 }
 
 describe("Steam connection alert classification", () => {
+  it.each([400, 401, 403, 404, 409, 429, 499, 500, 502, 503, 504, 522, 599])('alerts on upstream HTTP %s', status => {
+    expect(premiumWorkerFailureCode({ status, ok: false, payload: null, error: null })).toBe(`worker_http_${status}`);
+  });
+  it.each([200, 302, 399, 600])('ignores non-error HTTP %s', status => {
+    expect(premiumWorkerFailureCode({ status, ok: status === 200, payload: null, error: null })).toBeNull();
+  });
+  it('groups 522 failures across games, sanitizes payloads and reopens after resolution', async () => {
+    const { db, context } = testContext();
+    const input = { licenseId: 132, appId: '123', gameName: 'Local fixture', source: 'premium_activation',
+      worker: { status: 522, ok: false, payload: 'private raw response', error: { upstreamBody: 'secret-token', upstreamStatus: 522 } } };
+    await recordPremiumWorkerFailure(context, input);
+    await recordPremiumWorkerFailure(context, { ...input, appId: '456', source: 'premium_third_party_activation' });
+    const list = await listAdminAlerts(context);
+    expect(list.alerts).toHaveLength(1);
+    expect(list.alerts[0]).toMatchObject({ type: 'premium_worker_http', occurrence_count: 2 });
+    const detail = await getAdminAlert(context, list.alerts[0]!.id);
+    expect(detail?.events).toHaveLength(2);
+    expect(JSON.stringify(detail)).not.toMatch(/private raw response|secret-token/);
+    expect(detail?.events[0]?.payload.workerHttpStatus).toBe(522);
+    await updateAdminAlertStatus(context, list.alerts[0]!.id, 'resolved', 1);
+    await recordPremiumWorkerFailure(context, input);
+    expect((await listAdminAlerts(context)).alerts).toHaveLength(2);
+    db.close();
+  });
   it("recognizes Steam client not running without classifying unrelated failures", () => {
     expect(steamConnectionFailureCode({
       status: 502, ok: false,

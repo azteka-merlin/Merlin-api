@@ -69,13 +69,14 @@ async function fixture() {
     MERLIN_ACTIVATIONS: { head: vi.fn(async () => ({ key: '123/123.zip' })) },
   } as unknown as AppBindings;
   const c = { env } as AppContext;
+  const background: Promise<unknown>[] = [];
   async function activate(licenseId: number, extra: Record<string, unknown> = {}) {
     const token = await signAccessToken({ sub: licenseId, hwid: `device-${licenseId}`, type: 'access',
       exp: Math.floor(Date.now() / 1000) + 3600, jti: `fixture-${licenseId}` }, TEST_SECRET);
     return worker.fetch(new Request('https://api.example.test/api/premium/activate', {
       method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ appId: '123', ...extra }),
-    }), env, {} as ExecutionContext);
+    }), env, { waitUntil: (task: Promise<unknown>) => background.push(task) } as unknown as ExecutionContext);
   }
   async function addActivation(status: 'active' | 'expired', at: string) {
     const result = await database.prepare(`INSERT INTO premium_activations
@@ -84,7 +85,7 @@ async function fixture() {
         status === 'active' ? '2026-11-03T13:00:00.000Z' : '2026-11-02T01:00:00.000Z', at, at).run();
     return Number(result.meta.last_row_id);
   }
-  return { database, c, activate, addActivation, generate, env };
+  return { database, c, activate, addActivation, generate, env, background };
 }
 
 beforeEach(() => {
@@ -98,6 +99,22 @@ afterEach(async () => {
 });
 
 describe('Premium HTTP regression with native local D1 and migrated triggers', () => {
+  it.each([401, 429, 500, 522])('records upstream HTTP %s in Admin without charging the failed activation', async status => {
+    const h = await fixture();
+    h.generate.mockResolvedValueOnce(new Response('private-upstream-body', { status }));
+    const response = await h.activate(1, { operationId: `http-failure-${status}` });
+    expect(response.status).toBe(502);
+    await Promise.all(h.background);
+    expect(await h.database.prepare('SELECT status,activated_at,cooldown_until FROM premium_activations').first())
+      .toEqual({ status: 'failed', activated_at: null, cooldown_until: null });
+    expect(await h.database.prepare('SELECT COUNT(*) AS n FROM premium_activation_cycle_usage').first('n')).toBe(0);
+    expect(await h.database.prepare('SELECT type,occurrence_count FROM admin_alerts').first())
+      .toEqual({ type: 'premium_worker_http', occurrence_count: 1 });
+    const event = await h.database.prepare('SELECT payload_json FROM admin_alert_events').first<string>('payload_json');
+    expect(JSON.parse(event!).workerHttpStatus).toBe(status);
+    expect(event).not.toContain('private-upstream-body');
+  }, 30000);
+
   it('requires an Admin session and CSRF, cancels through HTTP and records one audit event', async () => {
     const h = await fixture();
     h.env.SESSION_HASH_SECRET = 'local-admin-retry-only';
