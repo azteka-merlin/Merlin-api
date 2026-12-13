@@ -81,6 +81,5 @@ Short map of external systems touched by the API. Do not add real credentials, p
 
 - Premium activation flows can call another Worker through `MERLIN_WORKER_URL`.
 - Requests authenticate with `MERLIN_WORKER_TOKEN`.
-- Production calls the tunnel's public HTTPS endpoint directly. Do not use the origin HTTP port as the public API URL: an HTTP-to-HTTPS redirect can change a POST into GET and discard its activation body. The tunnel forwards HTTPS traffic to the local HTTP worker on port 8080.
 - Current jobs include Premium activation and third-party token flows.
 - If either variable is missing, the API returns a configuration error for the affected flow.
