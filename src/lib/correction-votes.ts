@@ -15,7 +15,10 @@ type ViewerVoteRow = {
   vote: CorrectionVoteValue;
 };
 
-const MAX_FILTERED_APP_IDS = 150;
+// D1 accepts 100 bound parameters, including the viewer's license_id.
+// Above this size the existing query reads that viewer's votes once and
+// filters the requested AppIDs in memory, without extra database round trips.
+const MAX_FILTERED_APP_IDS = 99;
 
 function normalizeAppId(appId: string): string {
   const normalized = String(appId || "").trim();
