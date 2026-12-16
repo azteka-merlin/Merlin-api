@@ -31,12 +31,8 @@ Short map of external systems touched by the API. Do not add real credentials, p
 
 ## Depotbox
 
-- Used for game search and direct download of manifests/fixes.
-- Requires `DEPOTBOX_API_KEY`.
-- The authenticated launcher search keeps the availability filter disabled so titles
-  without a DepotBox manifest are discoverable. Public catalog discovery keeps that
-  filter enabled. Manifest availability is checked only when the launcher starts the
-  installation and can fall back to the other configured sources.
+- Used for direct download of manifests/fixes; requires `DEPOTBOX_API_KEY`.
+- Game search now uses the central D1 catalog first and Hubcap on a miss.
 - Calls must keep upstream failures isolated so other manifest sources/fallbacks can still be tried.
 
 ## Steam API
@@ -54,8 +50,11 @@ Short map of external systems touched by the API. Do not add real credentials, p
 
 ## Hubcap
 
-- Used as a manifest fallback.
-- Requires `HUBCAP_TOKEN`.
+- Used as a manifest source and for game search after a central-catalog miss.
+- Requires `HBCP_KEY` or `HUBCAP_TOKEN`.
+- Search makes one bounded request, persists games before replying, and uses shared
+  D1 caching, leases and rate-limit backoff. See `HUBCAP_API.md` and migration 0105.
+- Search does not import Hubcap image URLs or change manifest quota controls.
 
 ## Steam Store and SteamRaw
 

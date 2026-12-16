@@ -77,6 +77,6 @@ describe("Library metadata without Ryuu", () => {
     vi.spyOn(route, "getValidatedData").mockResolvedValue({ body: GameSearchRequest.parse({ searchTerm: "unknown title" }) } as never);
     const c = { env: { merlin_db: { prepare: () => ({ bind: () => ({ all: async () => ({ results: [] }) }) }) } },
       json: (body: unknown, status: number) => ({ body, status }) } as unknown as AppContext;
-    expect(await route.handle(c)).toMatchObject({ status: 200, body: { success: true, source: "depotbox", items: [] } });
+    expect(await route.handle(c)).toMatchObject({ status: 200, body: { success: true, source: "hubcap", items: [] } });
   });
 });

@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PublicCatalogRoute } from "../src/endpoints/public-catalog";
 import type { AppContext } from "../src/types";
@@ -12,6 +13,7 @@ afterEach(() => {
 function catalogContext() {
   const sqlite = new DatabaseSync(":memory:");
   databases.push(sqlite);
+  sqlite.exec(readFileSync(new URL('../migrations/0012_games_catalog.sql', import.meta.url), 'utf8'));
   sqlite.exec(`
     CREATE TABLE catalog_games (app_id TEXT PRIMARY KEY, name TEXT NOT NULL, normalized_name TEXT NOT NULL, cover_url TEXT);
     CREATE TABLE catalog_game_metadata (app_id TEXT PRIMARY KEY, category TEXT, release_date TEXT);

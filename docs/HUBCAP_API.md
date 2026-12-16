@@ -68,9 +68,20 @@ Antes de baixar, `src/lib/hubcap-quota.ts` consulta o uso gratuito e mantém um 
 
 O ZIP de manifest e os endpoints Lua são recursos distintos na documentação; não presumir que todo ZIP sempre contenha todos os arquivos necessários sem verificar o conteúdo real. Evitar chamadas extras de download que consumam cota apenas para obter imagens ou metadados.
 
-## Limite de escopo
+## Busca do catálogo
 
-A Hubcap é usada pelo Merlin somente no fluxo de manifests. Não consultar
-`/library` para nomes ou imagens, nem usar imagens retornadas por esse endpoint.
-As capas seguem as fontes atuais do Merlin/Steam e o fallback da Ryuu, com cache
-local e circuito de falha descritos em [GAME_IMAGE_SOURCES.md](GAME_IMAGE_SOURCES.md).
+A busca consulta `games_catalog` primeiro. Sem resultados, faz uma única chamada
+`GET /search` com uma página de até 100 itens, sem paginação automática, retry,
+consulta de cota ou cascata para outra fonte. AppIDs usam `app_ids`; nomes
+com menos de três caracteres ficam somente no banco.
+
+A migração `0105_hubcap_search_cache.sql` adiciona cache e leases compartilhados
+entre Workers. Consultas iguais compartilham uma chamada no mesmo isolate e
+uma trava D1 entre isolates; o gate da conta permite no máximo uma chamada
+em andamento e uma nova chamada por segundo. Resultados duram 15 minutos; vazios, cinco minutos; falhas, 30
+segundos. Um 429 pausa a conta por pelo menos 60 segundos e respeita Retry-After.
+Falhas no controle D1 não liberam chamadas externas sem proteção.
+
+Os jogos encontrados são gravados antes da resposta. As imagens permanecem no
+resolvedor atual: nenhuma URL de imagem do Hubcap é importada. A busca não usa
+nem altera o circuito ou a cota de download dos manifests.

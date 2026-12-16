@@ -1,19 +1,8 @@
 import { OpenAPIRoute } from "chanfana";
 import { HTTPException } from "hono/http-exception";
+import { searchHubcapGames } from "../lib/hubcap-search";
 import { requireLauncherSearchLicense } from "../lib/launcher-auth";
 import { type AppContext, GameSearchRequest, GameSearchResponse } from "../types";
-
-type GameSearchEnv = {
-	DEPOTBOX_API_KEY?: string;
-	JWT_SECRET?: string;
-};
-
-type DepotboxGame = {
-	appid?: string | number;
-	name?: string;
-	is_dlc?: boolean;
-	header_image_url?: string | null;
-};
 
 type SteamBasicAppDetails = {
 	success?: boolean;
@@ -50,43 +39,15 @@ type GamesCatalogUpsertItem = SearchItem & {
 };
 
 const USER_AGENT = "Merlin/2.0";
-const DEPOTBOX_SEARCH_URL = "https://depotbox.org/api/search-games";
 const RYUU_IMAGE_URL_TEMPLATE = "https://generator.ryuu.lol/files/images/{appid}.jpg";
 const GAMES_CATALOG_CACHE_TTL_MS = 5 * 60 * 1000;
 const STEAM_NO_IMAGE_CACHE_TTL_MS = 60 * 1000;
 const IMAGE_VALIDATION_CACHE_TTL_MS = 30 * 60 * 1000;
 const IMAGE_VALIDATION_FAILURE_TTL_MS = 5 * 60 * 1000;
 const STEAM_APPDETAILS_URL = "https://store.steampowered.com/api/appdetails";
-const STEAM_INVALID_APP_TYPE = "__invalid__";
 const SEARCH_SOURCE_TIMEOUT_MS = 3_000;
 const STEAM_SEARCH_TIMEOUT_MS = 2_500;
 const IMAGE_VALIDATION_TIMEOUT_MS = 1_500;
-const DEPOT_QUERY_CACHE_TTL_MS = 5 * 60 * 1000;
-const NON_PLAYABLE_NAME_PATTERNS = [
-	/\bcreation kit\b/i,
-	/\bscript extender\b/i,
-	/\bdedicated server\b/i,
-	/\bserver browser\b/i,
-	/\bauthoring tools?\b/i,
-	/\bmod tools?\b/i,
-	/\bsdk\b/i,
-	/\beditor\b/i,
-	/\bdeluxe content\b/i,
-	/\bsoundtrack\b/i,
-	/\bartbook\b/i,
-	/\bseason pass\b/i,
-	/\bupgrade pack\b/i,
-	/\blanguage pack\b/i,
-	/\bcosmetic pack\b/i,
-	/\bskin pack\b/i,
-	/\bbonus content\b/i,
-];
-const NON_PLAYABLE_DESCRIPTION_PATTERNS = [
-	/\brequires? .*base game\b/i,
-	/\bbase game required\b/i,
-	/\bdownloadable content\b/i,
-];
-
 let steamDetailsCache = new Map<string, {
 	expiresAt: number;
 	type: string | null;
@@ -99,11 +60,6 @@ let steamDetailsCache = new Map<string, {
 let imageValidationCache = new Map<string, {
 	expiresAt: number;
 	ok: boolean;
-}>();
-
-let depotSearchCache = new Map<string, {
-	expiresAt: number;
-	items: SearchItem[];
 }>();
 
 async function fetchWithTimeout(
@@ -196,48 +152,6 @@ export async function resolveLibraryGameMetadata(c: AppContext, appId: string): 
     const row = await c.env.merlin_db.prepare('SELECT app_id,name,cover_url,cover_source FROM games_catalog WHERE app_id=? LIMIT 1').bind(appId).first<GamesCatalogRow>();
     return row?.name?.trim() ? [{appId,name:row.name.trim(),coverUrl:row.cover_source === 'ryuu_image' ? null : row.cover_url || null,coverSource:row.cover_source === 'ryuu_image' ? null : row.cover_source || null}] : [];
   } catch { return []; }
-}
-
-function normalizeSearchKey(searchTerm: string, limit: number, includeUnavailable: boolean): string {
-	return `${String(searchTerm || "").trim().toLocaleLowerCase()}::${Math.max(1, Math.trunc(Number(limit) || 0))}::${includeUnavailable ? "all" : "available"}`;
-}
-
-function getCachedDepotSearch(searchTerm: string, limit: number, includeUnavailable: boolean): SearchItem[] | null {
-	const key = normalizeSearchKey(searchTerm, limit, includeUnavailable);
-	const cached = depotSearchCache.get(key);
-	if (cached && cached.expiresAt > Date.now()) {
-		return cached.items.map((item) => ({ ...item }));
-	}
-	depotSearchCache.delete(key);
-	return null;
-}
-
-function setCachedDepotSearch(searchTerm: string, limit: number, includeUnavailable: boolean, items: SearchItem[]): void {
-	depotSearchCache.set(normalizeSearchKey(searchTerm, limit, includeUnavailable), {
-		expiresAt: Date.now() + DEPOT_QUERY_CACHE_TTL_MS,
-		items: items.map((item) => ({ ...item })),
-	});
-}
-
-function normalizeDepotboxGame(entry: unknown): SearchItem | null {
-	if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null;
-
-	const candidate = entry as DepotboxGame;
-	const appId = String(candidate.appid || "").trim();
-	const name = typeof candidate.name === "string" ? candidate.name.trim() : "";
-	const isDlc = candidate.is_dlc === true;
-	const headerImageUrl = typeof candidate.header_image_url === "string"
-		? candidate.header_image_url.trim()
-		: "";
-
-	if (!/^\d+$/.test(appId) || !name || isDlc) return null;
-
-	return {
-		appId,
-		name,
-		coverUrl: headerImageUrl || null,
-		coverSource: headerImageUrl ? "depotbox_header_image" : null,
-	};
 }
 
 function normalizeGameSearchText(value: string): string {
@@ -355,34 +269,6 @@ function shouldValidateCatalogCover(item: SearchItem): boolean {
 		&& source !== "steam_header_image";
 }
 
-function matchesDepotHeavyFilters(details: {
-	name: string | null;
-	shortDescription: string | null;
-}): boolean {
-	const name = String(details.name || "").trim();
-	const shortDescription = String(details.shortDescription || "").trim();
-	const haystack = `${name} ${shortDescription}`;
-
-	if (NON_PLAYABLE_DESCRIPTION_PATTERNS.some((pattern) => pattern.test(shortDescription))) {
-		return true;
-	}
-
-	return NON_PLAYABLE_NAME_PATTERNS.some((pattern) => pattern.test(haystack));
-}
-
-function isLikelyPlayableDepotCandidate(details: {
-	type: string | null;
-	name: string | null;
-	shortDescription: string | null;
-}): boolean {
-	const type = String(details.type || "").trim().toLocaleLowerCase();
-	if (type && type !== "game") {
-		return false;
-	}
-
-	return !matchesDepotHeavyFilters(details);
-}
-
 async function finalizeCatalogItems(items: SearchItem[]): Promise<SearchItem[]> {
 	if (items.length === 0) {
 		return items;
@@ -488,194 +374,6 @@ async function finalizeCatalogItems(items: SearchItem[]): Promise<SearchItem[]> 
 	});
 }
 
-async function validateDepotboxResultsWithSteam(items: SearchItem[]): Promise<SearchItem[]> {
-	if (items.length === 0) {
-		return [];
-	}
-
-	const now = Date.now();
-	const appIdsToFetch = [...new Set(
-		items
-			.map((item) => item.appId)
-			.filter((appId) => {
-				const cached = steamDetailsCache.get(appId);
-				return !cached || cached.expiresAt <= now || !cached.type;
-			})
-	)];
-
-	let steamFetchSucceeded = appIdsToFetch.length === 0;
-	// The basic appdetails endpoint does not accept several IDs in one call.
-	// Keep the existing conservative name filter for multi-result searches;
-	// do not replace one invalid request with a burst of per-game requests.
-	if (appIdsToFetch.length === 1) {
-		try {
-			const url = new URL(STEAM_APPDETAILS_URL);
-			url.searchParams.set("appids", appIdsToFetch.join(","));
-			url.searchParams.set("filters", "basic");
-
-			const response = await fetchWithTimeout(url.toString(), {
-				headers: {
-					Accept: "application/json",
-					"User-Agent": USER_AGENT,
-				},
-			}, STEAM_SEARCH_TIMEOUT_MS);
-
-			if (response.ok) {
-				steamFetchSucceeded = true;
-				const payload = await response.json() as Record<string, SteamBasicAppDetails>;
-				for (const appId of appIdsToFetch) {
-					const details = payload?.[appId];
-					const hasBasicData = details?.success === true && details?.data;
-					const type = hasBasicData
-						? typeof details.data?.type === "string"
-							? details.data.type.trim().toLocaleLowerCase()
-							: null
-						: STEAM_INVALID_APP_TYPE;
-					const name = typeof details?.data?.name === "string"
-						? details.data.name.trim()
-						: null;
-					const shortDescription = typeof details?.data?.short_description === "string"
-						? details.data.short_description.trim()
-						: null;
-					const capsuleImage = typeof details?.data?.capsule_image === "string"
-						? details.data.capsule_image.trim()
-						: "";
-					const headerImage = typeof details?.data?.header_image === "string"
-						? details.data.header_image.trim()
-						: "";
-					const coverUrl = capsuleImage || headerImage || null;
-					const coverSource = capsuleImage
-						? "steam_capsule_image"
-						: headerImage
-							? "steam_header_image"
-							: null;
-
-					steamDetailsCache.set(appId, {
-						expiresAt: now + (coverUrl ? GAMES_CATALOG_CACHE_TTL_MS : STEAM_NO_IMAGE_CACHE_TTL_MS),
-						type,
-						name,
-						shortDescription,
-						coverUrl,
-						coverSource,
-					});
-				}
-			} else {
-				console.warn(`[games-search] steam validation returned HTTP ${response.status}`);
-				await response.body?.cancel();
-			}
-		} catch (error) {
-			console.warn("[games-search] steam validation request failed:", error instanceof Error ? error.message : "unknown error");
-		}
-	}
-
-	const validatedItems = items.filter((item) => {
-		const cached = steamDetailsCache.get(item.appId);
-		if (cached) {
-			return isLikelyPlayableDepotCandidate(cached);
-		}
-
-		return !matchesDepotHeavyFilters({
-			name: item.name,
-			shortDescription: null,
-		});
-	});
-
-	if (!steamFetchSucceeded && appIdsToFetch.length === 1 && validatedItems.length > 0) {
-		console.warn("[games-search] depotbox fallback is using heavy-filtered results because Steam validation is unavailable");
-	}
-
-	return Promise.all(
-		validatedItems.map(async (item) => {
-			const cached = steamDetailsCache.get(item.appId);
-			const sourceCoverUrl = typeof item.coverUrl === "string" ? item.coverUrl.trim() : "";
-
-			if (cached?.coverUrl) {
-				return {
-					...item,
-					name: cached.name || item.name,
-					coverUrl: cached.coverUrl,
-					coverSource: cached.coverSource,
-				};
-			}
-
-			if (sourceCoverUrl) {
-				return {
-					...item,
-					name: cached?.name || item.name,
-					coverUrl: sourceCoverUrl,
-					coverSource: item.coverSource || null,
-				};
-			}
-
-			return withFallbackCover({
-				...item,
-				name: cached?.name || item.name,
-				coverUrl: null,
-				coverSource: null,
-			});
-		})
-	);
-}
-
-async function searchDepotbox(
-	env: GameSearchEnv,
-	searchTerm: string,
-	limit: number,
-	includeUnavailable = false,
-): Promise<SearchSourceResult> {
-	if (!env.DEPOTBOX_API_KEY) {
-		console.warn("[games-search] depotbox api key is not configured");
-		return { ok: false, items: [] };
-	}
-
-	const cached = getCachedDepotSearch(searchTerm, limit, includeUnavailable);
-	if (cached) {
-		return { ok: true, items: cached };
-	}
-
-	try {
-		const response = await fetchWithTimeout(DEPOTBOX_SEARCH_URL, {
-			method: "POST",
-			headers: {
-				Accept: "application/json",
-				"Content-Type": "application/json",
-				"User-Agent": USER_AGENT,
-				"X-API-Key": env.DEPOTBOX_API_KEY,
-			},
-			body: JSON.stringify({
-				searchTerm,
-				limit,
-				filter_dlc: "exclude",
-				filter_availability: !includeUnavailable,
-			}),
-		}, SEARCH_SOURCE_TIMEOUT_MS);
-
-		if (!response.ok) {
-			console.warn(`[games-search] depotbox returned HTTP ${response.status}`);
-			await response.body?.cancel();
-			return { ok: false, items: [] };
-		}
-
-		const payload = await response.json() as { success?: boolean; games?: unknown[] };
-		if (payload.success === false || !Array.isArray(payload.games)) {
-			console.warn("[games-search] depotbox returned an invalid payload");
-			return { ok: false, items: [] };
-		}
-
-		const items = payload.games
-			.map(normalizeDepotboxGame)
-			.filter((item): item is SearchItem => Boolean(item))
-			.slice(0, limit);
-
-		const validatedItems = await validateDepotboxResultsWithSteam(items);
-		setCachedDepotSearch(searchTerm, limit, includeUnavailable, validatedItems);
-		return { ok: true, items: validatedItems };
-	} catch (error) {
-		console.warn("[games-search] depotbox request failed:", error instanceof Error ? error.message : "unknown error");
-		return { ok: false, items: [] };
-	}
-}
-
 async function searchD1Catalog(c: AppContext, searchTerm: string, limit: number): Promise<SearchItem[]> {
 	const query = searchTerm.trim();
 	const safeLimit = Math.max(1, Math.trunc(Number(limit) || 0));
@@ -689,7 +387,7 @@ async function searchD1Catalog(c: AppContext, searchTerm: string, limit: number)
 				`
 					SELECT app_id, name, cover_url, cover_source
 					FROM games_catalog
-					WHERE app_id = ?
+					WHERE app_id = ? AND type = 'game'
 					LIMIT 1
 				`,
 			)
@@ -711,7 +409,7 @@ async function searchD1Catalog(c: AppContext, searchTerm: string, limit: number)
 				SELECT g.app_id, g.name, g.cover_url, g.cover_source
 				FROM games_catalog_fts f
 				JOIN games_catalog g ON g.rowid = f.rowid
-				WHERE games_catalog_fts MATCH ?
+				WHERE games_catalog_fts MATCH ? AND g.type = 'game'
 				ORDER BY bm25(games_catalog_fts)
 				LIMIT ?
 			`,
@@ -727,9 +425,9 @@ async function searchD1Catalog(c: AppContext, searchTerm: string, limit: number)
 	}
 
 	return finalizeCatalogItems(rows
-		.slice(0, safeLimit)
 		.map(mapGamesCatalogRow)
-		.filter((item): item is SearchItem => Boolean(item)));
+		.filter((item): item is SearchItem => Boolean(item))
+		.slice(0, safeLimit));
 }
 
 async function upsertGamesCatalogItems(c: AppContext, items: GamesCatalogUpsertItem[]): Promise<void> {
@@ -791,7 +489,7 @@ export async function registerInstalledGameInCatalog(c: AppContext, appId: strin
 	// The launcher supplies only the App ID. Resolve the name on the server so a
 	// client cannot replace catalog names with a local page title or link slug.
 	const steamGame = await resolveSteamGameByAppId(appId, { allowMissingCover: true });
-	const game = steamGame || (await searchDepotbox(c.env as GameSearchEnv, appId, 4, true)).items
+	const game = steamGame || (await searchHubcapGames(c.env, appId)).items
 		.find(item => item.appId === appId);
 	if (!game) return false;
 
@@ -802,15 +500,26 @@ export async function registerInstalledGameInCatalog(c: AppContext, appId: strin
 		) VALUES (?, ?, 'game', ?, ?, '[]', 0, 0, NULL, NULL, ?, ?)
 		ON CONFLICT(app_id) DO NOTHING
 	`).bind(appId, game.name, game.coverUrl, game.coverSource,
-		steamGame ? "steam" : "depotbox", new Date().toISOString()).run();
+		steamGame ? "steam" : "hubcap", new Date().toISOString()).run();
 	return true;
 }
 
+async function searchHubcapAndSave(c: AppContext, searchTerm: string, limit: number): Promise<SearchSourceResult> {
+	const result = await searchHubcapGames(c.env, searchTerm);
+	if (!result.ok) return result;
+	const items = result.items;
+	// Persist before returning, so the very next search can use D1 immediately.
+	try { await upsertGamesCatalogItems(c, items.map(item => ({ ...item, catalogSource: "hubcap" }))); }
+	catch { console.warn("[games-search] Hubcap catalog save failed"); }
+	const query = normalizeGameSearchText(searchTerm);
+	const score = (name: string) => { const value = normalizeGameSearchText(name); return value === query ? 0 : value.startsWith(query) ? 1 : 2; };
+	return { ok: true, items: items.sort((a, b) => score(a.name) - score(b.name)).slice(0, limit) };
+}
+
 export async function searchGamesForCatalog(c: AppContext, searchTerm: string, limit: number): Promise<SearchItem[]> {
-	const depotbox = await searchDepotbox(c.env as Env & GameSearchEnv, searchTerm, limit);
-	if (!depotbox.ok) return [];
-	c.executionCtx.waitUntil(upsertGamesCatalogItems(c, depotbox.items.map((item) => ({ ...item, catalogSource: "depotbox" }))));
-	return depotbox.items;
+	const local = await searchD1Catalog(c, searchTerm, limit);
+	if (local.length) return local;
+	return (await searchHubcapAndSave(c, searchTerm, limit)).items;
 }
 
 export class GamesSearchRoute extends OpenAPIRoute {
@@ -854,7 +563,6 @@ export class GamesSearchRoute extends OpenAPIRoute {
 		await requireLauncherSearchLicense(c);
 		const searchTerm = data.body.searchTerm.trim();
 		const limit = data.body.limit;
-		const env = c.env as Env & GameSearchEnv;
     if (data.body.metadataOnly) {
       return c.json({success:true,source:'catalog',items:await resolveLibraryGameMetadata(c,searchTerm)},200);
     }
@@ -880,27 +588,7 @@ export class GamesSearchRoute extends OpenAPIRoute {
 			console.warn("[games-search] D1 catalog search failed:", error instanceof Error ? error.message : "unknown error");
 		}
 
-		const depotboxResult = await searchDepotbox(env, searchTerm, limit, true);
-		if (depotboxResult.ok) {
-			if (depotboxResult.items.length > 0) {
-				c.executionCtx.waitUntil(upsertGamesCatalogItems(c, depotboxResult.items.map((item) => ({
-					...item,
-					catalogSource: "depotbox",
-				}))).catch((error) => {
-					console.warn("[games-search] DepotBox catalog save failed:", error instanceof Error ? error.message : "unknown error");
-				}));
-			}
-			return c.json({
-				success: true,
-				source: "depotbox",
-				items: depotboxResult.items,
-			}, 200);
-		}
-
-		return c.json({
-			success: true,
-			source: "depotbox",
-			items: [],
-		}, 200);
+		const result = await searchHubcapAndSave(c, searchTerm, limit);
+		return c.json({ success: true, source: "hubcap", items: result.items }, 200);
 	}
 }

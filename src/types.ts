@@ -109,7 +109,7 @@ export const GameSearchItem = z.object({
 
 export const GameSearchResponse = z.object({
 	success: z.literal(true),
-	source: z.enum(["depotbox", "catalog"]),
+	source: z.enum(["depotbox", "hubcap", "catalog"]),
 	items: z.array(GameSearchItem),
 });
 
